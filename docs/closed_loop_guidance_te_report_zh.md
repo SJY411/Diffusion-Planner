@@ -6,129 +6,226 @@
 
 ---
 
-## 一、项目背景与核心问题定义
+## 一、项目背景、原版模型原理与核心问题定义
 
-### 1.1 原版 `Diffusion-Planner` 是如何工作的？
-`Diffusion-Planner` 是一种基于 **DiT（Diffusion Transformer）** 的端到端运动规划器。在 nuPlan 10 Hz 闭环仿真中，每一个 0.1 秒控制周期内都会执行如下闭环链路：
-1. **场景编码（Encoder）**：将自车历史状态、周边交通参与者（车辆/行人/骑行人）历史轨迹、以及高精地图车道线与红绿灯语义信息编码为统一的上下文条件特征；
-2. **扩散去噪采样（DiT Decoder + DPM-Solver++）**：从高斯随机噪声出发，以场景特征为条件，通过 10 步二阶 DPM-Solver++ 迭代去噪，直接预测未来 8 秒（80 个时间步，步长 0.1 s）的自车及周车多模态轨迹；
-3. **跟踪执行（LQR Controller + 运动学自行车模型）**：规划器输出的前馈 8 秒轨迹并不会被一次性走完，而是交由下游 LQR 跟踪控制器执行当前 0.1 秒的控制指令，下一帧再基于新的自车与环境观测重新规划（即**滚动时域控制，Receding-Horizon Control**）。
+### 1.1 零基础读懂原版 `Diffusion-Planner`：从场景编码到轨迹生成与引导采样
+
+很多读者刚接触这个项目时，最容易困惑的问题是：**“原版 `Diffusion-Planner` 到底是一个什么模型？它怎么把路况变成未来 8 秒轨迹的？”** 下面用零基础也能读懂的方式把原版底座讲透。
+
+`Diffusion-Planner`（ICLR 2025 Oral）的核心思想非常直观：**用扩散模型（Diffusion Transformer, DiT）在同一个去噪过程里，同时生成“自车未来 8 秒规划轨迹”和“周边 10 个交通参与者的未来 8 秒预测轨迹”**，并在推理阶段通过“分类器引导”灵活注入物理安全约束。
+
+```mermaid
+flowchart LR
+    I1["场景输入 (自车系)\n自车历史 [21,10]\n32周车 [32,21,11]\n70车道 [70,20,12]\n5静态障碍 [5,10]"]
+    E1["三路 MLP-Mixer 编码\nAgentFusion / LaneFusion / Static"]
+    E2["跨模态融合编码器\n3层 6头自注意力\n输出 107个上下文Token [B,107,192]"]
+    D1["DiT 扩散解码器 (3层Block)\nSelf-Attn (11车交互)\nCross-Attn (融合107场景Token)\nadaLN-Zero (时间步t + 参考线)"]
+    S1["DPM-Solver++ 10步去噪\n从噪声 x_T 还原干净轨迹 x_0\n+ Classifier Guidance 梯度修正"]
+    O1["轨迹输出 [11, 80, 4]\n自车+10邻居未来8秒\n(x, y, cosθ, sinθ)"]
+    C1["nuPlan 10Hz 闭环执行\nLQR 跟踪控制器 + 自行车模型\n每 0.1s 滚动重规划"]
+
+    I1 --> E1
+    E1 --> E2
+    E2 --> D1
+    D1 --> S1
+    S1 --> O1
+    O1 --> C1
+```
+
+#### ① 场景编码器（Encoder）：把复杂路况压缩成 107 个上下文向量
+所有输入首先统一转换到**自车坐标系（Ego-centric Frame）**——以自车当前后轴位置为原点、当前航向角为 $+x$ 轴正方向，从而赋予模型平移和旋转不变性：
+- **AgentFusionEncoder**：对最多 32 个周车过去 2 秒（21 帧）的轨迹 `[32, 21, 11]` 用 MLP-Mixer 编码为 32 个 192 维 token；
+- **LaneFusionEncoder**：对 100 m 范围内最多 70 条车道线 `[70, 20, 12]`（含限速与红绿灯状态）编码为 70 个 192 维 token；
+- **StaticFusionEncoder**：将最多 5 个静态障碍物 `[5, 10]` 编码为 5 个 192 维 token；
+- **FusionEncoder**：把 `32 + 70 + 5 = 107` 个 token 拼接，加上 7 维空间与类型位置编码，经 **3 层 6 头多头自注意力** 交互融合，输出统一场景上下文 `encoder_outputs`（形状 `[B, 107, 192]`）。
+
+#### ② DiT 扩散解码器（Decoder）与 VP-SDE 数学原理
+解码器要联合生成 **11 个智能体（1 自车 + 10 预测邻居）未来 8 秒（80 步，步长 0.1 s）** 的轨迹，每个时间步包含 4 维状态 $(x, y, \cos\theta, \sin\theta)$，拼上固定的第 0 步当前状态，单条轨迹维度为 $(1+80)\times 4 = 324$。
+- **前向加噪过程（VP-SDE，方差保持随机微分方程）**：采用线性噪声调度 $\beta(t) = (\beta_{\max} - \beta_{\min})t + \beta_{\min}$（其中 $\beta_{\min}=0.1,\ \beta_{\max}=20.0,\ t \in (0, 1]$）：
+  $$dx = -\frac{1}{2}\beta(t)\,x\,dt + \sqrt{\beta(t)}\,dw_t$$
+  任意时刻 $t$ 的加噪轨迹 $x_t$ 都可以由真值干净轨迹 $x_0$ 一步闭式采样得到：
+  $$q(x_t \mid x_0) = \mathcal{N}\!\big(\alpha_t x_0,\; (1 - \alpha_t^2)I\big), \qquad \alpha_t = \exp\!\Big(-\frac{1}{4}t^2(\beta_{\max}-\beta_{\min}) - \frac{1}{2}\beta_{\min}t\Big)$$
+  *关键物理约束*：第 0 步当前状态永不加噪（`initial_state_constraint`），确保生成轨迹严格从当前车位平滑出发。
+- **DiT 条件去噪网络**：由 3 层 DiT Block 堆叠而成，每层依次执行 **Self-Attention**（11 条轨迹互相博弈交互）与 **Cross-Attention**（查询编码器的 107 个地图与障碍物 token），同时把当前扩散时间步 $t$ 与规划参考线（Route）编码相加，通过 **adaLN-Zero** 动态调制每一层的缩放、偏移与门控。模型采用 `x_start` 目标，直接预测去噪后的干净轨迹 $\hat{x}_0 = f_\theta(x_t, t, c)$。
+
+#### ③ DPM-Solver++ 10 步快速采样与分类器引导（Classifier Guidance）
+传统扩散模型（DDPM）需要迭代几百步才能去噪，完全无法满足自动驾驶 10–20 Hz 实时性。`Diffusion-Planner` 采用二阶多步 **DPM-Solver++（ODE 求解器）**，仅需 **10 步**即可从随机噪声 $x_T$ 还原出高质量多模态轨迹 $x_0$。  
+在此基础上，如果希望**不重新训练权重**而在推理期注入避碰或舒适度偏好，可利用贝叶斯后验分解 $p(x_t \mid c, y) \propto p(x_t \mid c)\exp(E(x_t))$，在每步去噪的得分函数（或等价的预测噪声 $\epsilon_\theta$）上叠加能量函数 $E(x_t)$ 的梯度：
+$$\nabla_{x_t}\log p(x_t \mid c, y) = \nabla_{x_t}\log p(x_t \mid c) + \omega\,\nabla_{x_t}E(x_t)$$
+$$\tilde{\epsilon}_\theta(x_t, t, c) = \epsilon_\theta(x_t, t, c) - \omega\,\sigma_t\,\nabla_{x_t}E(x_t)$$
+其中 $\omega$ 为 `guidance_scale`，$\sigma_t = \sqrt{1 - \alpha_t^2}$ 为当前步噪声标准差。
+
+#### ④ 闭环滚动执行（Receding-Horizon Control）
+在 nuPlan 闭环仿真中，规划器每 0.1 秒输出一条未来 8 秒轨迹，但下游 **LQR 跟踪控制器** 只执行当前这一帧的控制指令；0.1 秒后，车辆运动到新位置、周车也前进了，规划器必须**重新编码、重新采样生成一条全新的 8 秒轨迹**。正是这个“每 0.1 秒反复重规划 + 控制器跟踪”的闭环过程，暴露出了本项目要解决的核心难题。
+
+---
 
 ### 1.2 真实痛点：为什么“开环指标好看”不等于“闭环好开”？
-扩散规划器能够很好地拟合人类驾驶的多模态分布，但一旦放进 **10 Hz 滚动时域闭环执行**，就会暴露出三个紧密耦合的工程痛点：
-1. **单帧平滑与闭环舒适的错位**：在去噪采样阶段注入动力学引导（Classifier Guidance），可以让单帧预测出的 8 秒轨迹变得很平滑（例如横向 `jy_p95` 下降 15%），但放进闭环仿真后，这部分收益常常在下游滚动执行中被完全吞噬，甚至在强交互场景下破坏安全余量。
-2. **跨帧重采样抖动（Receding-Horizon Resampling Jitter）**：相邻两帧重规划仅隔 0.1 秒，但自车前进与周边观测的微小变化经过非线性扩散采样器后，会在**同一未来绝对时间戳**上产生约 0.2 米的世界坐标跳变。下游控制器每 0.1 秒都在追逐一条轻微晃动的参考轨迹，叠加场景加减速后直接诱发舒适度越界甚至过弯刮擦。
-3. **多模态时序平均的“相位滞后陷阱”**：在机械臂操作（如 ACT）中常用的朴素时序加权平均（Naive Temporal Ensembling）无法直接照搬到自动驾驶——一旦遇到突发切入、紧急避让或换道决策切换（Mode Switch），把旧模态与新模态的轨迹硬平均，会产生严重**相位滞后**甚至合成一条撞向障碍物的“折衷轨迹”。
+1. **单帧平滑与闭环舒适的错位**：在去噪阶段注入动力学引导可以让单帧 8 秒预测轨迹明显变平顺（如开环 `jy_p95` 降 15%），但放进 10 Hz 闭环后，收益往往被下游执行过程彻底吞噬。
+2. **跨帧重采样抖动（Receding-Horizon Resampling Jitter）**：相邻两帧仅隔 0.1 秒，但自车前进与周边观测的微小漂移经非线性扩散采样器放大后，会在**同一未来绝对时间戳**上产生约 0.2 米的世界坐标跳变。控制器每 0.1 秒追逐一条轻微跳动的参考轨迹，叠加场景加减速后直接触发舒适度越界甚至过弯刮擦。
+3. **多模态时序平均的“相位滞后陷阱”**：将机械臂常用的朴素时序加权平均（Naive Temporal Ensembling）直接搬进自动驾驶，在突发避让或换道决策切换（Mode Switch）时会把新旧模态轨迹硬平均，制造严重**相位滞后**甚至合成撞向障碍物的折衷轨迹。
 
 ### 1.3 本项目做了什么？（全局六阶段演进路线）
-本项目没有停留在“跑通开源代码”或“盲目调参”，而是完整走完了一条**由量化证据驱动的六阶段工程闭环**：
+本项目没有停留在“跑通开源代码”或“盲目调参”，而是完整走完了一条**由量化证据逐级驱动的六阶段工程闭环**：
 
 ```mermaid
 flowchart TD
-    S1["阶段一：开环动力学引导扫描<br/>横向滤波线性代理梯度<br/>last1 @ 0.007: jy_p95 -15.0%, ADE +0.09%"] --> S2
-    S2["阶段二：mini 闭环迁移失效与 5 组控制变量排障<br/>强引导探针 + 纵向对照 + PLAN_DUMP_DIR 隔离<br/>+ PerfectTracking 反转 + 定种子 vs 降频重规划<br/>锁定真根因：条件漂移引发的 ~0.206m 跨帧重采样抖动"] --> S3
-    S3["阶段三：test14-hard 机制消融 (N=3)<br/>朴素时序集成 (h=8, d=0.3)<br/>暴露致命缺陷：相位滞后导致碰撞 (1.0 -> 0.6667)"] --> S4
-    S4["阶段四：硬阈值模态门控 (N=3 -> N=56 四臂对比)<br/>Hard Gate (h=3, d=0.8, g=1.0m) 治愈碰撞<br/>暴露二次缺陷：单帧清零重置毛刺 (jerk_absmax +2.0%)"] --> S5
-    S5["阶段五：连续软自适应衰减门控 (N=56 -> 全量 272/272)<br/>w_i = exp(-(m*age + k*div_i^2)), k=3.0<br/>全量 272：舒适度 +1.55%、碰撞 +0.54%、8 项动力学全面下降"] --> S6
-    S6["阶段六：诚实边界失效归因与后续演进<br/>精确定位 changing_lane (-0.051) 唯一压线案例<br/>引出工况自适应门控 + ONNX/TRT FP16 部署"]
+    S1["阶段一：开环动力学引导扫描\n设计横向滤波线性代理梯度\nlast1 @ 0.007：jy_p95 降 15.0%，ADE 仅 +0.09%"]
+    S2["阶段二：mini 闭环迁移失效与 5 组控制变量排障\n强引导探针 + 纵向对照 + PLAN_DUMP_DIR 隔离\n+ PerfectTracking 反转 + 定种子 vs 降频重规划\n锁定真根因：条件漂移引发的 ~0.206m 跨帧重采样抖动"]
+    S3["阶段三：test14-hard 机制消融 (N=3)\n朴素时序集成 (h=8, d=0.3)\n暴露致命缺陷：相位滞后导致碰撞 (1.0 → 0.6667)"]
+    S4["阶段四：硬阈值模态门控 (N=3 → N=56 四臂对比)\nHard Gate (h=3, d=0.8, g=1.0m) 治愈碰撞\n暴露二次缺陷：单帧清零重置毛刺 (jerk_absmax +2.0%)"]
+    S5["阶段五：连续软自适应衰减门控 (N=56 → 全量 272/272)\n公式 w_i = exp(-(m·age + k·div_i²)), k=3.0\n全量 272：舒适度 +1.55%、碰撞 +0.54%、8 项动力学全面下降"]
+    S6["阶段六：诚实边界失效归因与后续演进\n定位 changing_lane (-0.051) 唯一贴边压线案例\n引出工况自适应门控 + ONNX/TRT FP16 部署"]
+
+    S1 --> S2
+    S2 --> S3
+    S3 --> S4
+    S4 --> S5
+    S5 --> S6
 ```
 
 ---
 
-## 二、零基础拆解：原版推理机制改造思路与代码级全流程
-
-为了让你（以及不熟悉源码的读者）单看这一份文档就能把**“原版哪里不能直接用 → 我们怎么拆解改造 → 每段核心代码怎么跑通”**全部复习透，下面按改造先后顺序逐层拆解。
+## 二、零基础拆解：原版推理机制改造思路、前因后果与代码全流程
 
 ### 2.1 改造前核查：原版 `Diffusion-Planner` 推理端卡在哪里？
 
-拿到官方开源仓库后，我们首先对推理链路做了全量核查，发现虽然原版已经具备分类器引导的雏形，但存在 5 处“写死/缺失”的工程阻塞点，无法直接开展受控实验：
+拿到官方开源仓库后，我们首先逐文件核查了推理链路，发现原版虽然实现了分类器引导的雏形，但存在 5 处“写死/缺失”的工程阻塞点，无法直接开展严谨的受控实验：
 
 | 原版组件 | 改造前现状（卡点） | 我们的改造目标 |
 | :--- | :--- | :--- |
-| **引导聚合器** (`guidance_wrapper.py`) | `_guidance_fns` 里硬编码只包含一个 `collision_guidance_fn` | 重构为**多引导注册表**，支持 `["collision", "lateral", "longitudinal"]` 自由组合 |
+| **引导聚合器** (`guidance_wrapper.py`) | `_guidance_fns` 里硬编码只包含单一 `collision_guidance_fn` | 重构为**多引导注册表**，支持 `["collision", "lateral", "longitudinal"]` 自由组合 |
 | **引导强度** (`decoder.py`) | `guidance_scale=0.5`、`guidance_type="classifier"` 直接写死在函数里 | 改为从 `config` 与环境变量动态读取，支持 `0.001 ~ 0.1` 精细扫描 |
-| **注入时间窗** (`collision.py`) | 连续噪声时间掩码硬编码在文件内部，无法调节“什么时候注入” | 抽出统一参数 `guidance_time_window`（如 `last1=[0, 0.08]`、`late_half=[0, 0.5]`、`full=None`） |
-| **采样随机性** (`decoder.py`) | 每次前向固定调用无种子 `torch.randn`，无法区分差异是来自引导还是随机噪声 | 新增 `PLAN_SAMP_SEED` 环境变量开关，支持**同噪声配对公平对比**与抖动归因 |
+| **注入时间窗** (`collision.py`) | 连续噪声时间掩码硬编码在文件内部，无法调节“何时注入” | 抽出统一参数 `guidance_time_window`（如 `last1=[0, 0.08]`、`late_half=[0, 0.5]`、`full=None`） |
+| **采样随机性** (`decoder.py`) | 每次前向固定调用无种子 `torch.randn`，无法剥离随机噪声干扰 | 新增 `PLAN_SAMP_SEED` 环境变量开关，支持**同噪声配对公平对比**与抖动归因 |
 | **规划器输出层** (`planner.py`) | 无原始前馈轨迹落盘、无降频重规划、无跨帧时序融合 | 新增 `PLAN_DUMP_DIR` 落盘、`PLAN_REPLAN_EVERY` 降频与**世界坐标系软门控时序集成** |
 
 > **工程底线原则**：所有新增改动均遵循 **Config / Env 门控、默认关闭** 原则——不传任何新参数时，代码路径与上游原版 100% 等价，绝不破坏基线复现。
 
 ---
 
-### 2.2 系统整体架构与数据流图
+### 2.2 改造后的系统整体架构与数据流图
 
 ```mermaid
 flowchart LR
-    A["nuPlan 闭环环境状态<br/>(自车 + 周边交通参与者 + 高精地图)"] --> B["Diffusion-Planner 编码器<br/>(冻结官方权重)"]
-    B --> C["DiT 解码器 + DPM-Solver++<br/>(10 步去噪采样 + PLAN_SAMP_SEED)"]
-    G["[新增] 可组合动力学引导<br/>横向 (ay, jy) & 纵向 (ax, jx)<br/>高斯平滑线性代理 + 时间窗 [t_min, t_max]"] -.-> C
-    C --> D["原始 8 秒规划轨迹<br/>(PLAN_DUMP_DIR 落盘点)"]
-    D --> E["[新增] 世界坐标系软门控时序集成<br/>w_i = exp(-(m * age + k * div_i^2))<br/>滑窗缓存 h=3 + 角度圆周平均"]
-    E --> F["nuPlan LQR 跟踪控制器 &<br/>运动学自行车模型"]
-    F --> H["闭环全量指标评测<br/>(PDMS + 18 项连续动力学统计)"]
+    A["nuPlan 闭环环境状态\n自车 + 周边交通参与者 + 高精地图"]
+    B["Diffusion-Planner 编码器\n冻结官方权重"]
+    C["DiT 解码器 + DPM-Solver++\n10步去噪采样 + PLAN_SAMP_SEED"]
+    G["新增：可组合动力学引导\n横向 (ay, jy) 与纵向 (ax, jx)\n高斯平滑线性代理 + 时间窗"]
+    D["原始 8 秒规划轨迹\nPLAN_DUMP_DIR 落盘点"]
+    E["新增：世界坐标系软门控时序集成\nw_i = exp(-(m·age + k·div_i²))\n滑窗缓存 h=3 + 角度圆周平均"]
+    F["nuPlan LQR 跟踪控制器\n+ 运动学自行车模型"]
+    H["闭环全量指标评测\nPDMS + 18项连续动力学统计"]
+
+    A --> B
+    B --> C
+    G -.-> C
+    C --> D
+    D --> E
+    E --> F
+    F --> H
     F --> A
 ```
 
 ---
 
-### 2.3 核心改造一：推理期动力学引导（Classifier Guidance）是怎么插进扩散采样的？
+### 2.3 核心改造一：推理期动力学引导与确定性采样（前因 → 原理公式 → 作用）
 
-**1. 基本原理（零基础一句话理解）**  
-`Diffusion-Planner` 用 10 步二阶 DPM-Solver++ 把一团随机噪声 $x_T$ 一步步去噪还原成未来轨迹 $x_0$。所谓 **Classifier Guidance（推理期引导）**，就是在每一步去噪更新时，额外定义一个“能量函数” $E(x_t)$（能量越高代表越符合我们的物理偏好，比如越平顺、越不碰撞），对其求导得到梯度 $\nabla_{x_t} E(x_t)$，轻轻把当前去噪中的轨迹往“能量更高”的方向推一小步，全程**不需要重新训练神经网络权重**。
+#### ① 前因：我们是如何一步步发现这些问题的？
+1. **为什么要加横向/纵向动力学引导？**  
+   原版只自带了碰撞避障引导（`collision.py`），没有针对乘车舒适度的动力学引导。站在规控工程师的直觉上，扩散模型生成的轨迹在曲率和加加速度上存在高频锯齿，如果能在去噪循环末期注入可微的横向加速度/加加速度（$a_y, j_y$）惩罚，就有望以**零重训成本**直接磨平轨迹毛刺。
+2. **踩到的第一个工程大坑 — “裸 jerk 反传爆炸”**：  
+   最初直接构造裸二次能量 $E_{\text{raw}} = -\big(\overline{a_y^2} + 2\overline{j_y^2}\big)$ 反传梯度时，哪怕把 `guidance_scale` 压到极小值，生成轨迹的横向 jerk 也会从基线 `18` 直接爆炸到 `100+`！排查源码发现两层叠加根因：① `jerk` 是坐标 $y$ 的**三阶有限差分**，本身就把高频噪点放大了几十倍；② `GuidanceWrapper` 在算梯度前会经过一次去噪网络细化，网络的 Jacobian 矩阵进一步把高频锯齿二次放大。
+3. **踩到的第二个实验大坑 — “随机噪声淹没真实对比”**：  
+   扩散模型每次推理都从全新的随机高斯噪声 `torch.randn` 出发。我们在 nuPlan `mini` 真实样本上实测发现：同一场景不锁随机种子时，两次采样的轨迹终点就能差出 **`4.49 m`**；而锁定同一个随机噪声种子（`PLAN_SAMP_SEED=12345`）后，两臂仅差 **`0.08 m`**！如果不改造采样种子开关，根本无法分辨轨迹变化究竟是引导起的作用，还是随机抽签抽到了不同模态。
 
-**2. 关键工程技巧：为什么必须用“高斯平滑 + 线性代理”而不是直接对裸 jerk 求导？**  
-- `jerk`（加加速度）是横向坐标 $y$ 的**三阶有限差分**（$y \to v_y \to a_y \to j_y$），天然对高频微小噪点极度敏感；
-- 原版 `GuidanceWrapper` 计算梯度时会经过去噪网络的 Jacobian 矩阵，高频噪声被二次放大——实测直接反传裸 jerk 能量，即使 `scale` 调得很小，横向 jerk 也会从 18 直接爆炸到 100+。
-- 因此，[`lateral_dynamics.py`](../diffusion_planner/model/guidance/lateral_dynamics.py) 采用如下 5 步稳健计算流程（[`longitudinal_dynamics.py`](../diffusion_planner/model/guidance/longitudinal_dynamics.py) 同理，只是将代价换成非对称加速 `1.8` / 减速 `3.4 m/s²` 死区阈值 + 纵向 jerk）：
+#### ② 核心原理公式与流程框图
 
-```python
-# lateral_dynamics.py 核心思路（仅作用于自车 x[:, :1]，周边车辆 detach 不干扰）
-y      = x_ego[..., 1]                         # 取自车未来 80 步横向坐标
-v_y    = torch.diff(y, dim=-1) / dt            # 一阶差分 -> 横向速度
-a_y    = torch.diff(v_y, dim=-1) / dt          # 二阶差分 -> 横向加速度
-j_y    = torch.diff(a_y, dim=-1) / dt          # 三阶差分 -> 横向加加速度 (jerk)
-cost   = (a_y ** 2).mean() + 2.0 * (j_y ** 2).mean()
+```mermaid
+flowchart LR
+    X1["去噪中间轨迹 x_t\n仅切出自车横向 y = x_ego[...,1]\n周边邻居 detach 不受干扰"]
+    X2["三阶有限差分\nv_y = Δy/Δt\na_y = Δv_y/Δt\nj_y = Δa_y/Δt"]
+    X3["构造舒适度代价并求裸梯度\nL = mean(a_y²) + 2·mean(j_y²)\ng = ∂L / ∂y"]
+    X4["1D 高斯卷积平滑\ng_s = G_σ * g\n(σ=1.5, radius=4)\n压掉高频三阶噪点"]
+    X5["时间窗门控 + 线性代理能量\n仅在 t ∈ [t_min, t_max] 激活\nE = -s · Σ sg(g_s) · y"]
+    X6["注入 DPM-Solver++\n修正每步预测噪声\nε_tilde = ε - ω·σ_t·∇E"]
 
-grad   = torch.autograd.grad(cost, y)[0]       # 求裸梯度 ∂cost/∂y
-grad_s = gaussian_blur_1d(grad, sigma=1.5, radius=4)  # 沿时间轴高斯平滑，滤掉高频毛刺
-# 窗口外 (t 不在 guidance_time_window 内) 置零，且 grad_s.detach() 断开二阶计算图：
-energy = -(lateral_scale * (grad_s.detach() * y).sum())
+    X1 --> X2
+    X2 --> X3
+    X3 --> X4
+    X4 --> X5
+    X5 --> X6
 ```
 
-**3. 确定性采样开关（`decoder.py` 约 110–115 行）**  
-为实现公平的同噪声对比（及阶段二排障“抖动是否来自随机噪声”），在初始噪声 $x_T$ 处加入环境变量门控：
+- **有限差分与二次代价**（步长 $\Delta t = 0.1\,\text{s}$）：
+  $$v_{y,k} = \frac{y_{k+1}-y_k}{\Delta t}, \quad a_{y,k} = \frac{v_{y,k+1}-v_{y,k}}{\Delta t}, \quad j_{y,k} = \frac{a_{y,k+1}-a_{y,k}}{\Delta t}$$
+  $$L_{\text{lat}}(y) = \frac{1}{T-2}\sum_k a_{y,k}^2 + \frac{2}{T-3}\sum_k j_{y,k}^2$$
+- **高斯平滑与停止梯度（Stop-Gradient）线性代理能量**（核心防爆炸设计）：
+  $$g_s = G_{\sigma=1.5} * \frac{\partial L_{\text{lat}}}{\partial y}, \qquad E_{\text{lat}}(y, t) = -\,\mathbb{I}\big[t \in [t_{\min}, t_{\max}]\big] \cdot s_{\text{lat}} \sum_k \operatorname{sg}(g_{s,k}) \cdot y_k$$
+  由于对平滑梯度 $g_s$ 调用了 `.detach()`（即停止梯度算子 $\operatorname{sg}(\cdot)$），反向传播给 $y$ 的梯度严格等于平滑后的 $-s_{\text{lat}} g_s$，彻底切断二阶导数与网络 Jacobian 的高频放大链条。
+- **非对称纵向舒适度引导**（`longitudinal_dynamics.py`，对应 nuPlan `+2.40 / -4.05 m/s²` 阈值并留安全裕度）：
+  $$L_{\text{lon}}(x) = \frac{1}{T-2}\sum_k \Big[\max(a_{x,k} - 1.8,\, 0)^2 + \max(-a_{x,k} - 3.4,\, 0)^2\Big] + \lambda_j \frac{1}{T-3}\sum_k j_{x,k}^2$$
+  同样经高斯平滑线性代理后注册进 `GuidanceWrapper`。
+- **确定性初始噪声改造**（`decoder.py` 约 110–115 行）：
+  ```python
+  samp_seed = os.environ.get("PLAN_SAMP_SEED", "")
+  if samp_seed != "":
+      gen = torch.Generator(device=current_states.device).manual_seed(int(samp_seed))
+      noise = torch.randn(B, P, self._future_len, 4, generator=gen, device=current_states.device) * 0.5
+  else:
+      noise = torch.randn(B, P, self._future_len, 4, device=current_states.device) * 0.5
+  xT = torch.cat([current_states[:, :, None], noise], dim=2).reshape(B, P, -1)
+  ```
 
-```python
-samp_seed = os.environ.get("PLAN_SAMP_SEED", "")
-if samp_seed != "":
-    gen = torch.Generator(device=current_states.device).manual_seed(int(samp_seed))
-    noise = torch.randn(B, P, self._future_len, 4, generator=gen, device=current_states.device) * 0.5
-else:
-    noise = torch.randn(B, P, self._future_len, 4, device=current_states.device) * 0.5
-xT = torch.cat([current_states[:, :, None], noise], dim=2).reshape(B, P, -1)
-```
+#### ③ 这项改造意味着什么？起到了什么作用？
+- **工程意义**：把原版“写死且黑盒的单一碰撞引导”彻底升级为一个**数值稳定、多约束可自由插拔组合、去噪时间窗可精确扫描、且支持同噪声严格归因**的推理侧受控实验平台。
+- **实际作用**：① 在开环层面直接拿到稳定可复现的帕累托最优点（`last1 @ 0.007`：`jy_p95 -15.0%`、ADE 仅 `+0.09%`、9/10 场景胜出）；② `PLAN_SAMP_SEED` 在后续阶段二成为了证伪“随机噪声致抖假说”的决定性工具。
 
 ---
 
-### 2.4 核心改造二：规划器诊断钩子与世界坐标系软门控时序集成（`planner.py`）
+### 2.4 核心改造二：诊断钩子与世界坐标系连续软门控时序集成（前因 → 原理公式 → 作用）
 
-**1. 诊断钩子：前馈落盘与降频重规划**  
-在 `DiffusionPlanner.__init__` 与 `compute_planner_trajectory` 中嵌入两个轻量诊断开关：
-- `PLAN_DUMP_DIR`：每帧重规划时，将未经过 LQR 的原始 8 秒前馈预测（`pred_xy`、`pred_heading`、当前自车位姿 `ego0`、车体系投影 `lon_acc / lat_acc`）落盘为 `.npz`，用于隔离控制器分析 Plan 层真实舒适度与跨帧分歧；
-- `PLAN_REPLAN_EVERY=N`：每 $N$ 步才真正跑一次扩散模型，其余 $N-1$ 步复用缓存轨迹（boxcar-hold），用于验证简单降频重规划的上限与 stale-drift 缺陷。
+#### ① 前因：这项改造是如何被“一步步逼出来”的？
+这套设计并非拍脑袋想出来的，而是由**四连击闭环排障与消融实验**直接倒逼出来的：
+1. **第一次意外（开环收益在闭环归零）**：阶段一开环 `-15%` 的横向引导进到闭环后完全看不到舒适度提升；为了查清到底是规划器有问题还是 LQR 控制器有问题，我们在 `planner.py` 里加上了 **`PLAN_DUMP_DIR`（前馈轨迹落盘钩子）**，把 149 帧原始规划全部存出来算加速度，惊讶地发现**每条原始规划自身非常舒适（`lon ~ 0.32 m/s²`），越界（`2.9~3.0 m/s²`）全是在执行端出现的**。
+2. **第二次反转（拆掉 LQR 反而彻底撞车）**：把 LQR 换成逐字执行前馈轨迹的 `PerfectTrackingController`，纵向加速度直接飙升到 **`15.49 m/s²`** 并发生碰撞！把相邻两帧规划对齐到世界坐标系后，才真正抓住了隐藏元凶——**相邻 0.1 s 重规划之间存在中位 `0.206 m` 的跨帧重采样抖动**（且 `PLAN_SAMP_SEED` 定种子完全无效，说明根因是自车前进引发的**条件漂移**）。接着我们又加了 **`PLAN_REPLAN_EVERY`（降频重规划钩子）** 测试，发现每 1.0 s 重规划一次虽然把灾难压低 4–12 倍，但简单保持旧轨迹存在 `~4 m/s²` 的 stale-drift 地板，依然达不到 `2.40 m/s²` 舒适界。**结论彻底明朗：必须保持 10 Hz 新鲜重规划，同时在世界坐标系下对相邻几帧的重叠轨迹做时序融合！**
+3. **第三次踩坑（朴素时序集成导致相位滞后碰撞）**：第一版做了长历史慢衰减的朴素时序集成（`h=8, d=0.3`），抖动虽然降了，但在紧急避让时把旧模态和新模态轨迹硬平均，引发严重相位滞后，N=3 机制消融碰撞分从 `1.0000` 暴跌至 `0.6667`。
+4. **第四次踩坑（硬门控引发单帧重置毛刺）**：第二版把历史缩到 `h=3, d=0.8` 并加了 `1.0 m` 硬阈值门控（超阈即清空缓存），碰撞立刻治好；但扩到 N=56 后暴露出**二值清零瞬间的单帧阶跃毛刺**（前一帧平滑混合、下一帧断崖切回原始轨迹），导致 `jerk_absmax` 反升 `+2.0%`、舒适度下降。于是最终演化出第三版——**连续软自适应衰减门控（`PLAN_TE_SOFT_GATE_K`）**。
 
-**2. 世界坐标系连续软门控时序集成（`_apply_temporal_ensemble` 逐步骤拆解）**  
-为什么必须在**世界坐标系**下做融合，而不能在自车坐标系下直接平均？因为每过 0.1 秒自车自己向前开了 ~0.8 米并且转了弯，上一帧的“车前 5 米”和这一帧的“车前 5 米”根本不是物理世界的同一个点！完整 5 步流程如下：
+#### ② 核心原理公式与 5 步几何流程框图
 
-1. **坐标投影（自车系 → 世界系）**：利用当前帧自车后轴位姿 $(x_0, y_0, \theta_0)$，通过二维刚体旋转平移把当前 80 步预测轨迹 $(x_{\text{loc}}, y_{\text{loc}}, \psi_{\text{loc}})$ 变换到全局世界坐标系 $(X_{\text{world}}, Y_{\text{world}}, \Psi_{\text{world}})$，与当前步编号 $s_{\text{cur}}$ 一起写入长度上限为 $h=3$ 的滑窗缓存 `_te_buffer`。
-2. **绝对时间戳对齐**：历史缓存中第 $i$ 条轨迹（生成于步号 $s_i$，年龄 $\Delta t_i = s_{\text{cur}} - s_i \ge 0$）的第 $k + \Delta t_i$ 个预测点，正好对应当前帧的第 $k$ 个未来时刻（$k = 0, 1, \dots, 79 - \Delta t_i$）。
-3. **近端模态分歧度量（$d_i$）**：只在最关键的**近端未来 2.0 秒（前 20 个重叠点）**计算历史轨迹与当前最新轨迹的世界坐标欧氏距离 $d_i$。之所以只看近端 2.0 s，是因为远端（5–8 s）发散对当下控车不致命，而近端一旦出现大幅偏离说明发生了紧急避让或换道决策切换（Mode Switch）。
-4. **时空联合软衰减加权融合**：
-   - 若启用**硬门控**（`PLAN_TE_GATE_THRESH=1.0`）：只要近端最大分歧超 1.0 m 就瞬间清空历史缓存（会引发单帧阶跃毛刺）；
-   - 若启用**连续软门控**（`PLAN_TE_SOFT_GATE_K=3.0`）：不对缓存做二值清零，而是对每条历史轨迹赋予连续权重：
-     $$w_i = \exp\big(-(m \cdot \Delta t_i + k \cdot d_i^2)\big), \quad m=0.8,\; k=3.0$$
-   - 对每个未来时刻 $k$，将所有覆盖该时刻的轨迹按归一化权重 $\tilde{w}_i = w_i / \sum_j w_j$ 做加权平均；其中航向角 $\Psi$ 使用 $\text{atan2}(\sum \tilde{w}_i \sin\Psi_i,\ \sum \tilde{w}_i \cos\Psi_i)$ 做**圆周平均**，彻底杜绝 $\pm\pi$ 角度跨界跳变。
-5. **反投影输出（世界系 → 当前自车系）**：把融合后的世界坐标轨迹用 $(x_0, y_0, \theta_0)$ 的逆变换转回当前自车系，再交给 `transform_predictions_to_states` 供下游 LQR 控制器跟踪执行。
+> **为什么必须在“世界坐标系”下融合，而不能在自车坐标系直接平均？**  
+> 因为每过 0.1 秒自车自身前进了约 0.8 米并且转了弯，上一帧自车坐标系里的“前方 5 米”和当前帧自车坐标系里的“前方 5 米”根本不是地面上的同一个物理位置！只有把所有帧都投影到静止的**全局世界坐标系**，并按**绝对时间戳**对齐，两帧轨迹才具有物理可加性。
+
+```mermaid
+flowchart LR
+    T1["Step 1：坐标投影\n自车系轨迹 P_loc\n经 (x_0, y_0, θ_0) 刚体变换\n转为世界坐标 P_world 存入滑窗 (h=3)"]
+    T2["Step 2：绝对时间对齐\n年龄 Δt_i = s_cur - s_i\n历史步 k+Δt_i 对齐当前步 k"]
+    T3["Step 3：近端模态分歧\n仅取前 2.0s (20步) 重叠区间\n计算平均 L2 世界距离 d_i"]
+    T4["Step 4：软自适应衰减加权\nw_i = exp(-(m·Δt_i + k·d_i²))\n位置加权平均 + 航向角圆周平均"]
+    T5["Step 5：逆变换输出\n融合后世界轨迹反投影回\n当前自车系 → 送入 LQR 跟踪"]
+
+    T1 --> T2
+    T2 --> T3
+    T3 --> T4
+    T4 --> T5
+```
+
+1. **Step 1 — 自车系到世界系刚体变换**（当前自车后轴位姿 $(x_0, y_0, \theta_0)$）：
+   $$\begin{bmatrix} X_k \\ Y_k \end{bmatrix} = \begin{bmatrix} \cos\theta_0 & -\sin\theta_0 \\ \sin\theta_0 & \cos\theta_0 \end{bmatrix} \begin{bmatrix} x_k \\ y_k \end{bmatrix} + \begin{bmatrix} x_0 \\ y_0 \end{bmatrix}, \qquad \Psi_k = \psi_k + \theta_0$$
+2. **Step 2 & 3 — 绝对时间戳对齐与近端 2.0 s 模态分歧度 $d_i$**（缓存年龄 $\Delta t_i = s_{\text{cur}} - s_i \in \{0, 1, 2\}$，门控视界 $H_g = 20$ 即 2.0 秒）：
+   $$d_i = \frac{1}{H_g}\sum_{k=0}^{H_g - 1} \big\|\, P_i^{\text{world}}[k + \Delta t_i] - P_{\text{cur}}^{\text{world}}[k] \,\big\|_2$$
+   *为什么只取近端 2.0 s？* 远端（5–8 s）发散对当前控车影响小，而近端 2.0 s 直接决定即时安全性——一旦发生紧急避让或换道切换，近端 $d_i$ 会立刻显著增大。
+3. **Step 4 — 连续软自适应衰减权重与航向角圆周平均**：
+   $$w_i = \exp\!\Big(-\big(m \cdot \Delta t_i + k \cdot d_i^2\big)\Big), \qquad \tilde{w}_i = \frac{w_i}{\sum_j w_j} \qquad (m = 0.8,\; k = 3.0,\; h = 3)$$
+   - **物理直觉验算**：当处于正常重采样抖动（$d_i \approx 0.15\,\text{m}$）时，$\exp(-3.0 \times 0.15^2) \approx \mathbf{0.935}$，保留 **93.5%** 平滑能力；当发生紧急避让/模态切换（$d_i \ge 1.5\,\text{m}$）时，$\exp(-3.0 \times 1.5^2) \approx \mathbf{0.0012}$，历史权重自动平滑衰减归零。由于平方项 $d_i^2$ 在零点附近导数为 0 且全局 $C^\infty$ 连续可微，彻底消除了硬门控的 1 帧断崖毛刺。
+   - **位置与航向角融合**（对每个未来步 $k$，仅聚合覆盖该时刻的缓存轨迹，航向角用圆周平均防止 $\pm\pi$ 跨界跳变）：
+     $$\bar{P}_k^{\text{world}} = \sum_{i} \tilde{w}_{i,k}\, P_{i, k+\Delta t_i}^{\text{world}}, \qquad \bar{\Psi}_k^{\text{world}} = \operatorname{atan2}\!\left(\sum_i \tilde{w}_{i,k}\sin\Psi_{i, k+\Delta t_i}^{\text{world}},\; \sum_i \tilde{w}_{i,k}\cos\Psi_{i, k+\Delta t_i}^{\text{world}}\right)$$
+4. **Step 5 — 世界系反投影回当前自车系**：对 $(\bar{P}_k^{\text{world}}, \bar{\Psi}_k^{\text{world}})$ 施加旋转矩阵 $R(-\theta_0)$ 与平移逆变换，送入 `transform_predictions_to_states` 交给下游 LQR 控制器执行。
+
+#### ③ 这项改造意味着什么？起到了什么作用？
+- **工程意义**：它代表了一种**“用传统规控的物理稳定性去补齐生成式扩散模型闭环短板”**的典型量产架构思路——在不改动任何神经网络权重、不增加哪怕 1 毫秒 GPU 神经网络计算开销的前提下，从根源上桥接了“扩散多模态采样”与“10 Hz 连续物理控制”之间的鸿沟。
+- **实际作用**：同时化解了跨帧重采样抖动、朴素平均相位滞后碰撞、以及硬门控单帧重置毛刺三大顽疾，最终在全量 272 场景 `test14-hard` 上带来了 **舒适度 +1.55%、无责碰撞 +0.54%、8 项连续动力学全面改善** 的零重训联合收益。
 
 ---
 

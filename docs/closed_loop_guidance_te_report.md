@@ -12,12 +12,18 @@ Deploying a diffusion-based motion planner in **10 Hz closed-loop receding-horiz
 
 ```mermaid
 flowchart TD
-    S1["Phase 1: Open-Loop Dynamics Guidance Scan<br/>Gaussian-Smoothed Linear Surrogate Gradient<br/>last1 @ 0.007: jy_p95 -15.0%, ADE +0.09%"] --> S2
-    S2["Phase 2: Closed-Loop Transfer Failure & 5-Way Diagnostics<br/>Strong Probe + Longitudinal Control + PLAN_DUMP_DIR<br/>+ PerfectTracking + Fixed Seed + Reduced Replan<br/>Root Cause: ~0.206m Plan-to-Plan Resampling Jitter"] --> S3
-    S3["Phase 3: test14-hard Mechanism Ablation (N=3)<br/>Naive Temporal Ensembling (h=8, d=0.3)<br/>Fatal Flaw: Phase-Lag Collisions (1.0 -> 0.6667)"] --> S4
-    S4["Phase 4: Hard Mode-Consistency Gate (N=3 -> N=56)<br/>Hard Gate (h=3, d=0.8, g=1.0m) cures collisions<br/>Secondary Flaw: 1-Frame Reset Spike (jerk_absmax +2.0%)"] --> S5
-    S5["Phase 5: Continuous Soft Adaptive Decay (N=56 -> Full 272/272)<br/>w_i = exp(-(m*age + k*div_i^2)), k=3.0<br/>Full 272: Comfort +1.55%, Collisions +0.54%, 8/8 Dynamics Improved"] --> S6
-    S6["Phase 6: Honest Failure-Mode Attribution & Future Work<br/>changing_lane (-0.051) -> Maneuver-Aware Gating + ONNX/TRT FP16"]
+    S1["Phase 1: Open-Loop Dynamics Guidance Scan\nGaussian-Smoothed Linear Surrogate Gradient\nlast1 @ 0.007: jy_p95 -15.0%, ADE +0.09%"]
+    S2["Phase 2: Closed-Loop Transfer Failure & 5-Way Diagnostics\nStrong Probe + Longitudinal Control + PLAN_DUMP_DIR\n+ PerfectTracking + Fixed Seed + Reduced Replan\nRoot Cause: ~0.206m Plan-to-Plan Resampling Jitter"]
+    S3["Phase 3: test14-hard Mechanism Ablation (N=3)\nNaive Temporal Ensembling (h=8, d=0.3)\nFatal Flaw: Phase-Lag Collisions (1.0 → 0.6667)"]
+    S4["Phase 4: Hard Mode-Consistency Gate (N=3 → N=56)\nHard Gate (h=3, d=0.8, g=1.0m) cures collisions\nSecondary Flaw: 1-Frame Reset Spike (jerk_absmax +2.0%)"]
+    S5["Phase 5: Continuous Soft Adaptive Decay (N=56 → Full 272/272)\nw_i = exp(-(m·age + k·div_i²)), k=3.0\nFull 272: Comfort +1.55%, Collisions +0.54%, 8/8 Dynamics Improved"]
+    S6["Phase 6: Honest Failure-Mode Attribution & Future Work\nchanging_lane (-0.051) → Maneuver-Aware Gating + ONNX/TRT FP16"]
+
+    S1 --> S2
+    S2 --> S3
+    S3 --> S4
+    S4 --> S5
+    S5 --> S6
 ```
 
 ---
@@ -26,13 +32,22 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    A["nuPlan Closed-Loop State<br/>(Ego + Agents + HD Map)"] --> B["Diffusion-Planner Encoder<br/>(Frozen Upstream Weights)"]
-    B --> C["DiT Decoder + DPM-Solver++<br/>(10-Step Sampling)"]
-    G["[New] Composable Dynamics Guidance<br/>Lateral (ay, jy) & Longitudinal (ax, jx)<br/>Configurable Time Window [t_min, t_max]"] -.-> C
-    C --> D["Raw 8s Ego Trajectory<br/>(Local -> World Frame)"]
-    D --> E["[New] Soft-Gated Temporal Ensembling<br/>w_i = exp(-(m * age + k * div_i^2))<br/>World-Frame Buffer (h=3)"]
-    E --> F["nuPlan LQR Tracker &<br/>Kinematic Bicycle Model"]
-    F --> H["Closed-Loop Metrics<br/>(PDMS + 18 Continuous Dynamics)"]
+    A["nuPlan Closed-Loop State\nEgo + Agents + HD Map"]
+    B["Diffusion-Planner Encoder\nFrozen Upstream Weights"]
+    C["DiT Decoder + DPM-Solver++\n10-Step Sampling"]
+    G["New: Composable Dynamics Guidance\nLateral (ay, jy) & Longitudinal (ax, jx)\nConfigurable Time Window"]
+    D["Raw 8s Ego Trajectory\nLocal → World Frame"]
+    E["New: Soft-Gated Temporal Ensembling\nw_i = exp(-(m·age + k·div_i²))\nWorld-Frame Buffer (h=3)"]
+    F["nuPlan LQR Tracker &\nKinematic Bicycle Model"]
+    H["Closed-Loop Metrics\nPDMS + 18 Continuous Dynamics"]
+
+    A --> B
+    B --> C
+    G -.-> C
+    C --> D
+    D --> E
+    E --> F
+    F --> H
     F --> A
 ```
 
