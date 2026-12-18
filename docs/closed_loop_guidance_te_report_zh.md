@@ -197,10 +197,12 @@ $$w_i = \exp\big(-(m \cdot \Delta t_i + k \cdot d_i^2)\big), \quad m = 0.8,\; k 
 1. **真实高精地图 BEV 轨迹前后对比：高曲率转弯碰撞消除（`a2fc81fb19985d60`, `high_lateral_acceleration`）**
 
 ![真实场景 BEV 轨迹碰撞避免对比](../assets/img/case_bev_trajectory_comparison.png)
+![多工况真实 BEV 轨迹三宫格对比](../assets/img/case_bev_multi_scenario_gallery.png)
 
 - **图解与结论**：
-  - 在真实的路口大曲率右转场景中，**红色 Baseline 自车轮廓**因重规划抖动向外漂移，在 `t=13.0s` 处与橙色交互车辆车角发生刮擦碰撞（`dist=0.00 m`，`collisions=0.0`，`PDMS=0.000`）；
-  - **蓝色 Soft-Gated TE 自车轮廓**保持更平顺紧凑的内侧过弯弧线，在 `t=13.0s` 保持 `0.79 m` 间隙、全程最小安全净距 **`0.36 m`**，实现 **`collisions: 0.0 → 1.0`**、**`PDMS: 0.000 → 0.688`**。
+  - **高曲率转弯避碰（`a2fc81fb19985d60`, 左图/详情图）**：红色 Baseline 自车轮廓因重规划抖动向外漂移，在 `t=13.0s` 刮擦橙色交互车车角（`dist=0.00 m`，`PDMS=0.000`）；蓝色 Soft-Gated TE 走更紧凑平顺的内侧弧线，全程最小净距 **`0.36 m`**，实现 **`collisions: 0.0 → 1.0`**、**`PDMS: 0.000 → 0.688`**。
+  - **上下客区复杂博弈避碰（`99e63d494deb5808`, 三宫格中图）**：同样将 Baseline 的车角碰撞（`PDMS=0.000`）扭转为无接触安全通过（**`PDMS: 0.000 → 0.609`**）。
+  - **诚实边界失效案例（`5d392fa38ff65c3f`, 三宫格右图）**：全量 272 场景中唯一多出的 1 例可行驶区域压线（贡献了 `changing_lane` 全部 `-0.051` 降幅），自车贴近右侧路沿行驶时仅 `0.12 m` 的最大轨迹偏差即导致右角轻微压边，直观印证了引入工况自适应门控的必要性。
 
 2. **Plan 层 vs 执行层隔离诊断 + Soft-Gated TE 修复实证（`9891d19fd245546a`, `near_multiple_vehicles`）**
 

@@ -157,8 +157,9 @@ retains ~93.5% smoothing weight under normal jitter ($d_i \approx 0.15\text{ m}$
 1. **Real HD-Map BEV Trajectory Comparison (`a2fc81fb19985d60`, `high_lateral_acceleration`)**
 
 ![Real-Scenario BEV Trajectory Comparison](../assets/img/case_bev_trajectory_comparison.png)
+![Multi-Scenario Real BEV Trajectory Gallery](../assets/img/case_bev_multi_scenario_gallery.png)
 
-- During a tight high-curvature turn, **Baseline's red ego footprint** drifts slightly outward and clips the conflicting orange vehicle at `t=13.0s` (`dist=0.00 m`, `collisions=0.0`, `PDMS=0.000`). **Soft-Gated TE** suppresses trajectory wobble, tracks a cleaner inner arc (`0.79 m` separation at `t=13.0s`, **`0.36 m` minimum clearance** throughout), and converts the collision into a safe pass (`collisions 0.0 → 1.0`, `PDMS 0.000 → 0.688`).
+- **Two Collision-Avoidance Wins + One Honest Boundary Case**: Soft-Gated TE cures tight-turn collision in `a2fc81fb19985d60` (`0.00 m → 0.36 m` min clearance, `PDMS 0.000 → 0.688`) and pickup/dropoff collision in `99e63d494deb5808` (`PDMS 0.000 → 0.609`), while `5d392fa38ff65c3f` (`changing_lane`, `0.12 m` max divergence near the right road edge) transparently visualizes the sole drivable-area regression across all 272 scenarios.
 
 2. **Plan-Layer vs. Executed Acceleration (`9891d19fd245546a`, `near_multiple_vehicles`)**
 
