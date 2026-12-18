@@ -35,30 +35,125 @@ flowchart TD
 
 ---
 
-## 二、系统架构与相对上游的代码级改造说明
+## 二、零基础拆解：原版推理机制改造思路与代码级全流程
+
+为了让你（以及不熟悉源码的读者）单看这一份文档就能把**“原版哪里不能直接用 → 我们怎么拆解改造 → 每段核心代码怎么跑通”**全部复习透，下面按改造先后顺序逐层拆解。
+
+### 2.1 改造前核查：原版 `Diffusion-Planner` 推理端卡在哪里？
+
+拿到官方开源仓库后，我们首先对推理链路做了全量核查，发现虽然原版已经具备分类器引导的雏形，但存在 5 处“写死/缺失”的工程阻塞点，无法直接开展受控实验：
+
+| 原版组件 | 改造前现状（卡点） | 我们的改造目标 |
+| :--- | :--- | :--- |
+| **引导聚合器** (`guidance_wrapper.py`) | `_guidance_fns` 里硬编码只包含一个 `collision_guidance_fn` | 重构为**多引导注册表**，支持 `["collision", "lateral", "longitudinal"]` 自由组合 |
+| **引导强度** (`decoder.py`) | `guidance_scale=0.5`、`guidance_type="classifier"` 直接写死在函数里 | 改为从 `config` 与环境变量动态读取，支持 `0.001 ~ 0.1` 精细扫描 |
+| **注入时间窗** (`collision.py`) | 连续噪声时间掩码硬编码在文件内部，无法调节“什么时候注入” | 抽出统一参数 `guidance_time_window`（如 `last1=[0, 0.08]`、`late_half=[0, 0.5]`、`full=None`） |
+| **采样随机性** (`decoder.py`) | 每次前向固定调用无种子 `torch.randn`，无法区分差异是来自引导还是随机噪声 | 新增 `PLAN_SAMP_SEED` 环境变量开关，支持**同噪声配对公平对比**与抖动归因 |
+| **规划器输出层** (`planner.py`) | 无原始前馈轨迹落盘、无降频重规划、无跨帧时序融合 | 新增 `PLAN_DUMP_DIR` 落盘、`PLAN_REPLAN_EVERY` 降频与**世界坐标系软门控时序集成** |
+
+> **工程底线原则**：所有新增改动均遵循 **Config / Env 门控、默认关闭** 原则——不传任何新参数时，代码路径与上游原版 100% 等价，绝不破坏基线复现。
+
+---
+
+### 2.2 系统整体架构与数据流图
 
 ```mermaid
 flowchart LR
     A["nuPlan 闭环环境状态<br/>(自车 + 周边交通参与者 + 高精地图)"] --> B["Diffusion-Planner 编码器<br/>(冻结官方权重)"]
-    B --> C["DiT 解码器 + DPM-Solver++<br/>(10 步去噪采样)"]
-    G["[新增] 可组合动力学引导<br/>横向 (ay, jy) & 纵向 (ax, jx)<br/>可配去噪时间窗 [t_min, t_max]"] -.-> C
-    C --> D["原始 8 秒规划轨迹<br/>(自车系 -> 世界坐标系)"]
-    D --> E["[新增] 连续软门控时序集成<br/>w_i = exp(-(m * age + k * div_i^2))<br/>世界坐标系滑窗缓存 (h=3)"]
+    B --> C["DiT 解码器 + DPM-Solver++<br/>(10 步去噪采样 + PLAN_SAMP_SEED)"]
+    G["[新增] 可组合动力学引导<br/>横向 (ay, jy) & 纵向 (ax, jx)<br/>高斯平滑线性代理 + 时间窗 [t_min, t_max]"] -.-> C
+    C --> D["原始 8 秒规划轨迹<br/>(PLAN_DUMP_DIR 落盘点)"]
+    D --> E["[新增] 世界坐标系软门控时序集成<br/>w_i = exp(-(m * age + k * div_i^2))<br/>滑窗缓存 h=3 + 角度圆周平均"]
     E --> F["nuPlan LQR 跟踪控制器 &<br/>运动学自行车模型"]
     F --> H["闭环全量指标评测<br/>(PDMS + 18 项连续动力学统计)"]
     F --> A
 ```
 
-### 核心代码改动与实现细节
+---
 
-| 模块类别 | 新增 / 修改文件 | 具体实现了什么（代码级逻辑） |
-| :--- | :--- | :--- |
-| **横向动力学引导** | [`lateral_dynamics.py`](../diffusion_planner/model/guidance/lateral_dynamics.py) | 提取自车横向坐标 $y$，通过有限差分计算 $a_y, j_y$ 并构造二次代价 $\overline{a_y^2}+2\overline{j_y^2}$；对梯度沿时间维做 1D 高斯平滑（$\sigma=1.5,\text{radius}=4$）后 `detach()` 构造线性代理能量回传，避免 DiT Jacobian 放大三阶差分高频噪声导致发散。 |
-| **纵向舒适度引导** | [`longitudinal_dynamics.py`](../diffusion_planner/model/guidance/longitudinal_dynamics.py) | 针对 nuPlan 非对称纵向舒适度阈值（`+2.40 / -4.05 m/s²`），设置留有安全裕度的死区阈值（加速 `1.8` / 减速 `3.4 m/s²`）与纵向 jerk 平滑代价，同样采用高斯滤波线性代理形式注入。 |
-| **可组合引导框架** | [`guidance_wrapper.py`](../diffusion_planner/model/guidance/guidance_wrapper.py), [`collision.py`](../diffusion_planner/model/guidance/collision.py) | 将原版写死的单一碰撞引导重构为注册表机制，支持 `collision` / `lateral` / `longitudinal` 任意组合；抽出硬编码时间窗改为可配参数 `guidance_time_window`；修复批量掩码与参数字典就地篡改问题。 |
-| **确定性与推理控制** | [`decoder.py`](../diffusion_planner/model/module/decoder.py), [`config.py`](../diffusion_planner/utils/config.py) | 取消 `guidance_scale=0.5` 硬编码，支持配置与环境变量（`PLAN_SAMP_SEED`、`PLAN_GUIDANCE_SCALE`、`PLAN_DIFFUSION_STEPS`）精细控制，保障严格公平的同噪声配对与 A/B 消融实验。 |
-| **诊断钩子与软门控时序集成** | [`planner.py`](../diffusion_planner/planner/planner.py) | ① 兼容多格式权重加载；② 加入 `PLAN_DUMP_DIR` 逐帧前馈轨迹落盘与 `PLAN_REPLAN_EVERY` 降频重规划诊断钩子；③ 实现世界坐标系滑窗缓存 `_te_buffer`：每帧将自车系轨迹投影至世界坐标，与历史缓存按绝对时间戳对齐计算近端 2.0 s 重叠 L2 分歧 $d_i$，支持硬门控（`PLAN_TE_GATE_THRESH`）与**连续软自适应衰减门控（`PLAN_TE_SOFT_GATE_K`）**，加权融合后再反投影回当前自车系输出。 |
-| **闭环评测与分片聚合工具链** | [`run_test14hard_local.py`](../run_test14hard_local.py), [`compare_ab_results.py`](../compare_ab_results.py), [`aggregate_chunked_272.py`](../aggregate_chunked_272.py) | 一键拉起单卡 Ray 多进程闭环仿真；自动从 `metrics/*.parquet` 提取官方 Macro/Micro PDMS 及 18 项连续动力学分布（p90 / p95 / absmax）；针对大批量仿真内存瓶颈，支持 4×68 互不重叠分片执行与 272/272 唯一场景无损聚合校验。 |
+### 2.3 核心改造一：推理期动力学引导（Classifier Guidance）是怎么插进扩散采样的？
+
+**1. 基本原理（零基础一句话理解）**  
+`Diffusion-Planner` 用 10 步二阶 DPM-Solver++ 把一团随机噪声 $x_T$ 一步步去噪还原成未来轨迹 $x_0$。所谓 **Classifier Guidance（推理期引导）**，就是在每一步去噪更新时，额外定义一个“能量函数” $E(x_t)$（能量越高代表越符合我们的物理偏好，比如越平顺、越不碰撞），对其求导得到梯度 $\nabla_{x_t} E(x_t)$，轻轻把当前去噪中的轨迹往“能量更高”的方向推一小步，全程**不需要重新训练神经网络权重**。
+
+**2. 关键工程技巧：为什么必须用“高斯平滑 + 线性代理”而不是直接对裸 jerk 求导？**  
+- `jerk`（加加速度）是横向坐标 $y$ 的**三阶有限差分**（$y \to v_y \to a_y \to j_y$），天然对高频微小噪点极度敏感；
+- 原版 `GuidanceWrapper` 计算梯度时会经过去噪网络的 Jacobian 矩阵，高频噪声被二次放大——实测直接反传裸 jerk 能量，即使 `scale` 调得很小，横向 jerk 也会从 18 直接爆炸到 100+。
+- 因此，[`lateral_dynamics.py`](../diffusion_planner/model/guidance/lateral_dynamics.py) 采用如下 5 步稳健计算流程（[`longitudinal_dynamics.py`](../diffusion_planner/model/guidance/longitudinal_dynamics.py) 同理，只是将代价换成非对称加速 `1.8` / 减速 `3.4 m/s²` 死区阈值 + 纵向 jerk）：
+
+```python
+# lateral_dynamics.py 核心思路（仅作用于自车 x[:, :1]，周边车辆 detach 不干扰）
+y      = x_ego[..., 1]                         # 取自车未来 80 步横向坐标
+v_y    = torch.diff(y, dim=-1) / dt            # 一阶差分 -> 横向速度
+a_y    = torch.diff(v_y, dim=-1) / dt          # 二阶差分 -> 横向加速度
+j_y    = torch.diff(a_y, dim=-1) / dt          # 三阶差分 -> 横向加加速度 (jerk)
+cost   = (a_y ** 2).mean() + 2.0 * (j_y ** 2).mean()
+
+grad   = torch.autograd.grad(cost, y)[0]       # 求裸梯度 ∂cost/∂y
+grad_s = gaussian_blur_1d(grad, sigma=1.5, radius=4)  # 沿时间轴高斯平滑，滤掉高频毛刺
+# 窗口外 (t 不在 guidance_time_window 内) 置零，且 grad_s.detach() 断开二阶计算图：
+energy = -(lateral_scale * (grad_s.detach() * y).sum())
+```
+
+**3. 确定性采样开关（`decoder.py` 约 110–115 行）**  
+为实现公平的同噪声对比（及阶段二排障“抖动是否来自随机噪声”），在初始噪声 $x_T$ 处加入环境变量门控：
+
+```python
+samp_seed = os.environ.get("PLAN_SAMP_SEED", "")
+if samp_seed != "":
+    gen = torch.Generator(device=current_states.device).manual_seed(int(samp_seed))
+    noise = torch.randn(B, P, self._future_len, 4, generator=gen, device=current_states.device) * 0.5
+else:
+    noise = torch.randn(B, P, self._future_len, 4, device=current_states.device) * 0.5
+xT = torch.cat([current_states[:, :, None], noise], dim=2).reshape(B, P, -1)
+```
+
+---
+
+### 2.4 核心改造二：规划器诊断钩子与世界坐标系软门控时序集成（`planner.py`）
+
+**1. 诊断钩子：前馈落盘与降频重规划**  
+在 `DiffusionPlanner.__init__` 与 `compute_planner_trajectory` 中嵌入两个轻量诊断开关：
+- `PLAN_DUMP_DIR`：每帧重规划时，将未经过 LQR 的原始 8 秒前馈预测（`pred_xy`、`pred_heading`、当前自车位姿 `ego0`、车体系投影 `lon_acc / lat_acc`）落盘为 `.npz`，用于隔离控制器分析 Plan 层真实舒适度与跨帧分歧；
+- `PLAN_REPLAN_EVERY=N`：每 $N$ 步才真正跑一次扩散模型，其余 $N-1$ 步复用缓存轨迹（boxcar-hold），用于验证简单降频重规划的上限与 stale-drift 缺陷。
+
+**2. 世界坐标系连续软门控时序集成（`_apply_temporal_ensemble` 逐步骤拆解）**  
+为什么必须在**世界坐标系**下做融合，而不能在自车坐标系下直接平均？因为每过 0.1 秒自车自己向前开了 ~0.8 米并且转了弯，上一帧的“车前 5 米”和这一帧的“车前 5 米”根本不是物理世界的同一个点！完整 5 步流程如下：
+
+1. **坐标投影（自车系 → 世界系）**：利用当前帧自车后轴位姿 $(x_0, y_0, \theta_0)$，通过二维刚体旋转平移把当前 80 步预测轨迹 $(x_{\text{loc}}, y_{\text{loc}}, \psi_{\text{loc}})$ 变换到全局世界坐标系 $(X_{\text{world}}, Y_{\text{world}}, \Psi_{\text{world}})$，与当前步编号 $s_{\text{cur}}$ 一起写入长度上限为 $h=3$ 的滑窗缓存 `_te_buffer`。
+2. **绝对时间戳对齐**：历史缓存中第 $i$ 条轨迹（生成于步号 $s_i$，年龄 $\Delta t_i = s_{\text{cur}} - s_i \ge 0$）的第 $k + \Delta t_i$ 个预测点，正好对应当前帧的第 $k$ 个未来时刻（$k = 0, 1, \dots, 79 - \Delta t_i$）。
+3. **近端模态分歧度量（$d_i$）**：只在最关键的**近端未来 2.0 秒（前 20 个重叠点）**计算历史轨迹与当前最新轨迹的世界坐标欧氏距离 $d_i$。之所以只看近端 2.0 s，是因为远端（5–8 s）发散对当下控车不致命，而近端一旦出现大幅偏离说明发生了紧急避让或换道决策切换（Mode Switch）。
+4. **时空联合软衰减加权融合**：
+   - 若启用**硬门控**（`PLAN_TE_GATE_THRESH=1.0`）：只要近端最大分歧超 1.0 m 就瞬间清空历史缓存（会引发单帧阶跃毛刺）；
+   - 若启用**连续软门控**（`PLAN_TE_SOFT_GATE_K=3.0`）：不对缓存做二值清零，而是对每条历史轨迹赋予连续权重：
+     $$w_i = \exp\big(-(m \cdot \Delta t_i + k \cdot d_i^2)\big), \quad m=0.8,\; k=3.0$$
+   - 对每个未来时刻 $k$，将所有覆盖该时刻的轨迹按归一化权重 $\tilde{w}_i = w_i / \sum_j w_j$ 做加权平均；其中航向角 $\Psi$ 使用 $\text{atan2}(\sum \tilde{w}_i \sin\Psi_i,\ \sum \tilde{w}_i \cos\Psi_i)$ 做**圆周平均**，彻底杜绝 $\pm\pi$ 角度跨界跳变。
+5. **反投影输出（世界系 → 当前自车系）**：把融合后的世界坐标轨迹用 $(x_0, y_0, \theta_0)$ 的逆变换转回当前自车系，再交给 `transform_predictions_to_states` 供下游 LQR 控制器跟踪执行。
+
+---
+
+### 2.5 新增配置与环境变量总控字典（复习与复现速查）
+
+| 文件位置 | 开关 / 参数名 | 默认值 | 作用说明 | 所属实验阶段 |
+| :--- | :--- | :---: | :--- | :---: |
+| `guidance_wrapper.py` | `guidance_fns` | `["collision"]` | 组合启用 `collision` / `lateral` / `longitudinal` 引导项 | 阶段 1–2 |
+| `config.py` / `decoder.py` | `guidance_scale` / `PLAN_GUIDANCE_SCALE` | `0.0` | 控制分类器引导梯度缩放强度（开环最优 `0.007`） | 阶段 1–2 |
+| `collision.py` / `*_dynamics.py` | `guidance_time_window` | `None` | 连续去噪时间激活窗口（如 `last1=[0, 0.08]`） | 阶段 1–2 |
+| `decoder.py` | `PLAN_DIFFUSION_STEPS` | `10` | 覆盖 DPM-Solver++ 去噪步数（用于步数-延迟帕累托扫描） | 部署/消融 |
+| `decoder.py` | `PLAN_SAMP_SEED` | `""` (关闭) | 固定去噪初始随机噪声，实现同噪声配对对比与抖动归因 | 阶段 2 |
+| `planner.py` | `PLAN_DUMP_DIR` | `""` (关闭) | 落盘逐帧 8 秒原始前馈规划 `.npz`，用于 Plan 层隔离诊断 | 阶段 2 |
+| `planner.py` | `PLAN_REPLAN_EVERY` | `1` | 每 $N$ 步重规划一次，验证降频 boxcar-hold 下限 | 阶段 2 |
+| `planner.py` | `PLAN_TEMPORAL_ENSEMBLE` | `0` (关闭) | 开启世界坐标系时序集成（配 `PLAN_TE_HISTORY=3`, `PLAN_TE_DECAY=0.8`） | 阶段 3–5 |
+| `planner.py` | `PLAN_TE_GATE_THRESH` | `0.0` (关闭) | 硬阈值模态一致性门控（如 `1.0` m，超阈清空历史缓存） | 阶段 4 |
+| `planner.py` | `PLAN_TE_SOFT_GATE_K` | `0.0` (关闭) | **连续软自适应衰减门控系数**（核心最优方案 `k=3.0`） | 阶段 5 |
+
+### 配套评测与聚合脚本清单
+
+| 脚本文件 | 核心职责 |
+| :--- | :--- |
+| [`run_test14hard_local.py`](../run_test14hard_local.py) | 一键触发单卡 Ray 并行闭环评测，统一封装 Baseline / Guidance / Hard-TE / Soft-TE 全套 CLI 开关与分片过滤配置 |
+| [`compare_ab_results.py`](../compare_ab_results.py) | 自动解析多个实验目录的 `aggregator_metric/*.parquet` 与 `metrics/*.parquet`，输出 PDMS、14 类细分与 18 项连续动力学对比表 |
+| [`aggregate_chunked_272.py`](../aggregate_chunked_272.py) | 面向大批量内存安全评估，将 4×68 互不重叠分片结果去重校验（断言 272/272 唯一场景无遗漏），精确计算官方 Macro-Average 与 Micro-Average |
 
 ---
 
