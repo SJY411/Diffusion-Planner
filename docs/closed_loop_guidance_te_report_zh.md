@@ -192,6 +192,25 @@ $$w_i = \exp\big(-(m \cdot \Delta t_i + k \cdot d_i^2)\big), \quad m = 0.8,\; k 
 | `starting_right_turn` | 20 | 0.688 (c=0.85) | 0.672 (c=0.85) | -0.016 |
 | `changing_lane` | 20 | 0.648 (c=0.80) | 0.597 (c=0.80) | -0.051 |
 
+#### 真实高难场景级诊断与削峰可视化（来自全量 272 场景实测数据）
+
+1. **Plan 层 vs 执行层隔离诊断 + Soft-Gated TE 修复实证（`9891d19fd245546a`, `near_multiple_vehicles`）**
+
+![真实场景 Plan 层与执行层纵向加速度对比](../assets/img/case_plan_vs_exec_comfort_flip.png)
+
+- **图解与结论**：
+  - **绿线（Plan 层 149 条前馈规划中位数）**全程低于 `+2.40 m/s²` 舒适界（中位峰值仅 `2.18 m/s²`），再次坐实“单条规划自身舒适、越界由滚动重采样抖动 + LQR 跟踪叠加制造”；
+  - **红线（Baseline 执行）**在 `t=0.6s` 处冲出 `+2.40 m/s²`（峰值 `2.57 m/s²`，比 Plan 中位数高出 `+0.43 m/s²`），导致舒适度直接判负（`comfort=0`, `PDMS=0.872`）；
+  - **蓝线（Soft-Gated TE 执行）**在送入 LQR 前平滑抑制跨帧重采样抖动，将峰值精准压回舒适界内（`2.39 m/s²`，`comfort=1`, `PDMS 0.872 → 0.995`），且同步把该场景纵向 jerk 峰值削减 **`-23.0%`**（`3.61 → 2.78 m/s³`）。
+
+2. **双向 Jerk 越界削峰实证（正加速越界 & 急刹负越界同步修复）**
+
+![真实场景双向 Jerk 削峰对比](../assets/img/case_jerk_peak_shaving.png)
+
+- **图解与结论**：
+  - **左图（`3e673b48bbf15727`, `high_lateral_acceleration`）**：Baseline 正向加速 jerk 突破 `+4.13 m/s³` 舒适界（`4.22 m/s³`, `comfort=0`），Soft-Gated TE 将尖峰削平至 **`3.60 m/s³`（`-14.7%`）**，`comfort 0→1`，`PDMS 0.562 → 0.688`；
+  - **右图（`a22b2b1e04595a0e`, `high_magnitude_speed`）**：Baseline 高速制动负向 jerk 突破 `-4.13 m/s³`（`-4.21 m/s³`, `comfort=0`），Soft-Gated TE 将尖峰削平至 **`-3.57 m/s³`（`-15.2%`）**，`comfort 0→1`，`PDMS 0.755 → 0.878`。
+
 ---
 
 ## 四、核心结论与边界失效归因（阶段六）

@@ -152,6 +152,20 @@ retains ~93.5% smoothing weight under normal jitter ($d_i \approx 0.15\text{ m}$
 | `starting_right_turn` | 20 | 0.688 (c=0.85) | 0.672 (c=0.85) | -0.016 |
 | `changing_lane` | 20 | 0.648 (c=0.80) | 0.597 (c=0.80) | -0.051 |
 
+#### Real-Scenario Case Studies: Plan-Layer Isolation & Bidirectional Jerk Peak Shaving
+
+1. **Plan-Layer vs. Executed Acceleration (`9891d19fd245546a`, `near_multiple_vehicles`)**
+
+![Plan-Layer vs Executed Acceleration Comfort Flip](../assets/img/case_plan_vs_exec_comfort_flip.png)
+
+- Across 149 dumped feedforward plans, the **plan-layer median stays below `+2.40 m/s²` everywhere** (`max 2.18 m/s²`), whereas **Baseline execution overshoots to `2.57 m/s²`** (`comfort=0`, `PDMS=0.872`). **Soft-Gated TE** suppresses pre-LQR resampling jitter and pulls the executed peak cleanly inside bound (**`2.39 m/s²`**, `comfort=1`, `PDMS=0.995`, `lon_jerk -23.0%`).
+
+2. **Bidirectional Jerk Peak Shaving (`high_lateral_acceleration` & `high_magnitude_speed`)**
+
+![Bidirectional Jerk Peak Shaving](../assets/img/case_jerk_peak_shaving.png)
+
+- Soft-Gated TE cures both **positive acceleration-jerk breaches** (`3e673b48bbf15727`: `4.22 → 3.60 m/s³`, `-14.7%`, `PDMS 0.562 → 0.688`) and **negative braking-jerk breaches** (`a22b2b1e04595a0e`: `-4.21 → -3.57 m/s³`, `-15.2%`, `PDMS 0.755 → 0.878`).
+
 ---
 
 ## 4. Phase 6: Conclusions, Failure-Mode Analysis & Future Work
