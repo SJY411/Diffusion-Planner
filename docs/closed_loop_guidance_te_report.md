@@ -152,15 +152,21 @@ retains ~93.5% smoothing weight under normal jitter ($d_i \approx 0.15\text{ m}$
 | `starting_right_turn` | 20 | 0.688 (c=0.85) | 0.672 (c=0.85) | -0.016 |
 | `changing_lane` | 20 | 0.648 (c=0.80) | 0.597 (c=0.80) | -0.051 |
 
-#### Real-Scenario Case Studies: Plan-Layer Isolation & Bidirectional Jerk Peak Shaving
+#### Real-Scenario Case Studies: BEV Trajectory, Plan-Layer Isolation & Bidirectional Jerk Peak Shaving
 
-1. **Plan-Layer vs. Executed Acceleration (`9891d19fd245546a`, `near_multiple_vehicles`)**
+1. **Real HD-Map BEV Trajectory Comparison (`a2fc81fb19985d60`, `high_lateral_acceleration`)**
+
+![Real-Scenario BEV Trajectory Comparison](../assets/img/case_bev_trajectory_comparison.png)
+
+- During a tight high-curvature turn, **Baseline's red ego footprint** drifts slightly outward and clips the conflicting orange vehicle at `t=13.0s` (`dist=0.00 m`, `collisions=0.0`, `PDMS=0.000`). **Soft-Gated TE** suppresses trajectory wobble, tracks a cleaner inner arc (`0.79 m` separation at `t=13.0s`, **`0.36 m` minimum clearance** throughout), and converts the collision into a safe pass (`collisions 0.0 → 1.0`, `PDMS 0.000 → 0.688`).
+
+2. **Plan-Layer vs. Executed Acceleration (`9891d19fd245546a`, `near_multiple_vehicles`)**
 
 ![Plan-Layer vs Executed Acceleration Comfort Flip](../assets/img/case_plan_vs_exec_comfort_flip.png)
 
 - Across 149 dumped feedforward plans, the **plan-layer median stays below `+2.40 m/s²` everywhere** (`max 2.18 m/s²`), whereas **Baseline execution overshoots to `2.57 m/s²`** (`comfort=0`, `PDMS=0.872`). **Soft-Gated TE** suppresses pre-LQR resampling jitter and pulls the executed peak cleanly inside bound (**`2.39 m/s²`**, `comfort=1`, `PDMS=0.995`, `lon_jerk -23.0%`).
 
-2. **Bidirectional Jerk Peak Shaving (`high_lateral_acceleration` & `high_magnitude_speed`)**
+3. **Bidirectional Jerk Peak Shaving (`high_lateral_acceleration` & `high_magnitude_speed`)**
 
 ![Bidirectional Jerk Peak Shaving](../assets/img/case_jerk_peak_shaving.png)
 

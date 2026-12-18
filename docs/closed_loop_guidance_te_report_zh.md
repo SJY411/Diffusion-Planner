@@ -194,7 +194,15 @@ $$w_i = \exp\big(-(m \cdot \Delta t_i + k \cdot d_i^2)\big), \quad m = 0.8,\; k 
 
 #### 真实高难场景级诊断与削峰可视化（来自全量 272 场景实测数据）
 
-1. **Plan 层 vs 执行层隔离诊断 + Soft-Gated TE 修复实证（`9891d19fd245546a`, `near_multiple_vehicles`）**
+1. **真实高精地图 BEV 轨迹前后对比：高曲率转弯碰撞消除（`a2fc81fb19985d60`, `high_lateral_acceleration`）**
+
+![真实场景 BEV 轨迹碰撞避免对比](../assets/img/case_bev_trajectory_comparison.png)
+
+- **图解与结论**：
+  - 在真实的路口大曲率右转场景中，**红色 Baseline 自车轮廓**因重规划抖动向外漂移，在 `t=13.0s` 处与橙色交互车辆车角发生刮擦碰撞（`dist=0.00 m`，`collisions=0.0`，`PDMS=0.000`）；
+  - **蓝色 Soft-Gated TE 自车轮廓**保持更平顺紧凑的内侧过弯弧线，在 `t=13.0s` 保持 `0.79 m` 间隙、全程最小安全净距 **`0.36 m`**，实现 **`collisions: 0.0 → 1.0`**、**`PDMS: 0.000 → 0.688`**。
+
+2. **Plan 层 vs 执行层隔离诊断 + Soft-Gated TE 修复实证（`9891d19fd245546a`, `near_multiple_vehicles`）**
 
 ![真实场景 Plan 层与执行层纵向加速度对比](../assets/img/case_plan_vs_exec_comfort_flip.png)
 
@@ -203,7 +211,7 @@ $$w_i = \exp\big(-(m \cdot \Delta t_i + k \cdot d_i^2)\big), \quad m = 0.8,\; k 
   - **红线（Baseline 执行）**在 `t=0.6s` 处冲出 `+2.40 m/s²`（峰值 `2.57 m/s²`，比 Plan 中位数高出 `+0.43 m/s²`），导致舒适度直接判负（`comfort=0`, `PDMS=0.872`）；
   - **蓝线（Soft-Gated TE 执行）**在送入 LQR 前平滑抑制跨帧重采样抖动，将峰值精准压回舒适界内（`2.39 m/s²`，`comfort=1`, `PDMS 0.872 → 0.995`），且同步把该场景纵向 jerk 峰值削减 **`-23.0%`**（`3.61 → 2.78 m/s³`）。
 
-2. **双向 Jerk 越界削峰实证（正加速越界 & 急刹负越界同步修复）**
+3. **双向 Jerk 越界削峰实证（正加速越界 & 急刹负越界同步修复）**
 
 ![真实场景双向 Jerk 削峰对比](../assets/img/case_jerk_peak_shaving.png)
 

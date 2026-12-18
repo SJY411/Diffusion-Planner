@@ -52,11 +52,13 @@ All modifications are **config/env-gated and off by default**, preserving 100% b
 | `te_naive (h=8, d=0.3)` | 0.3183 | 0.6667 | 0.2782 | 0.2453 |
 | **`te_hard_gate (h=3, d=0.8, gate=1.0m)`** | **0.5413** | **1.0000** | **0.2866 (-3.6%)** | **0.2854 (-7.5%)** |
 
-### 4. Real-Scenario Closed-Loop Case Studies (Plan-Layer Isolation & Jerk Peak Shaving)
+### 4. Real-Scenario Closed-Loop Case Studies (BEV Trajectory, Plan-Layer Isolation & Jerk Peak Shaving)
 
+![Real-Scenario BEV Trajectory Comparison](assets/img/case_bev_trajectory_comparison.png)
 ![Plan-Layer vs Executed Acceleration Comfort Flip](assets/img/case_plan_vs_exec_comfort_flip.png)
 ![Bidirectional Jerk Peak Shaving](assets/img/case_jerk_peak_shaving.png)
 
+- **BEV Trajectory Collision Avoidance (`a2fc81fb19985d60`, `high_lateral_acceleration`)**: During a tight high-curvature turn, Baseline's red ego footprint drifts outward and clips the conflicting vehicle at `t=13.0s` (`dist=0.00 m`, `PDMS=0.000`), whereas Soft-Gated TE tracks a smoother inner arc and passes safely (`min clearance=0.36 m`, `collisions 0.0 → 1.0`, `PDMS=0.688`).
 - **Plan-Layer Isolation (`9891d19fd245546a`)**: Feedforward plans remain comfortable everywhere (`median max 2.18 < 2.40 m/s²`), while Baseline execution overshoots to `2.57 m/s²` (`comfort=0`, `PDMS=0.872`); Soft-Gated TE pulls execution back inside bound (`2.39 m/s²`, `comfort=1`, `PDMS=0.995`, `lon_jerk -23.0%`).
 - **Bidirectional Jerk Peak Shaving**: Simultaneously cures positive acceleration-jerk breaches (`4.22 → 3.60 m/s³`, `-14.7%`) and negative braking-jerk breaches (`-4.21 → -3.57 m/s³`, `-15.2%`).
 
