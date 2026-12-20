@@ -67,6 +67,11 @@ def parse_args():
     parser.add_argument("--te-gate-thresh", type=float, default=0.0, help="Hard mode-consistency L2 gate threshold in meters (0 = off)")
     parser.add_argument("--te-soft-gate-k", type=float, default=0.0, help="Soft adaptive decay coefficient k in exp(-(m*age + k*div^2)) (0 = off)")
     parser.add_argument("--te-gate-horizon", type=int, default=20, help="Overlap steps for consistency gate (20 = 2.0s)")
+    parser.add_argument("--te-frenet", action="store_true", help="Enable Frenet-decoupled lon/lat adaptive soft gating (P2)")
+    parser.add_argument("--te-lat-decay", type=float, default=0.8, help="Base lateral temporal decay m_lat (matches lon decay on straight roads)")
+    parser.add_argument("--te-lat-k", type=float, default=20.0, help="Lateral divergence penalty k_lat")
+    parser.add_argument("--te-alpha-lat", type=float, default=8.0, help="Lateral maneuver decay boost alpha_lat")
+    parser.add_argument("--te-alpha-launch", type=float, default=2.0, help="Non-braking low-speed launch lon decay boost")
     parser.add_argument("--replan-every", type=int, default=1, help="Replan every N steps (1 = every step)")
     parser.add_argument("--samp-seed", type=str, default="", help="Fixed initial noise seed (empty = random)")
     parser.add_argument("--diffusion-steps", type=int, default=10, help="DPM-Solver++ steps")
@@ -108,6 +113,8 @@ def main():
             suffix_parts.append(f"g{args.te_gate_thresh}")
         if args.te_soft_gate_k > 0.0:
             suffix_parts.append(f"sk{args.te_soft_gate_k}")
+        if args.te_frenet:
+            suffix_parts.append(f"frenet_ld{args.te_lat_decay}_lk{args.te_lat_k}")
     if args.replan_every > 1:
         suffix_parts.append(f"replan{args.replan_every}")
     if args.samp_seed:
@@ -150,6 +157,12 @@ def main():
         env["PLAN_TE_GATE_THRESH"] = str(args.te_gate_thresh)
         env["PLAN_TE_SOFT_GATE_K"] = str(args.te_soft_gate_k)
         env["PLAN_TE_GATE_HORIZON"] = str(args.te_gate_horizon)
+        if args.te_frenet:
+            env["PLAN_TE_FRENET_DECOUPLED"] = "1"
+            env["PLAN_TE_LAT_DECAY"] = str(args.te_lat_decay)
+            env["PLAN_TE_LAT_K"] = str(args.te_lat_k)
+            env["PLAN_TE_ALPHA_LAT"] = str(args.te_alpha_lat)
+            env["PLAN_TE_ALPHA_LAUNCH"] = str(args.te_alpha_launch)
     if args.dump_plan:
         dump_dir = os.path.join(args.exp_root, "plan_dump", f"{'_'.join(suffix_parts)}_{ts}")
         env["PLAN_DUMP_DIR"] = dump_dir
