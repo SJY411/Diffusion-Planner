@@ -12,12 +12,18 @@ Deploying a diffusion-based motion planner in **10 Hz closed-loop receding-horiz
 
 ```mermaid
 flowchart TD
-    S1["Phase 1: Open-Loop Dynamics Guidance Scan<br/>Gaussian-Smoothed Linear Surrogate Gradient<br/>last1 @ 0.007: jy_p95 -15.0%, ADE +0.09%"] --> S2
-    S2["Phase 2: Closed-Loop Transfer Failure & 5-Way Diagnostics<br/>Strong Probe + Longitudinal Control + PLAN_DUMP_DIR<br/>+ PerfectTracking + Fixed Seed + Reduced Replan<br/>Root Cause: ~0.206m Plan-to-Plan Resampling Jitter"] --> S3
-    S3["Phase 3: test14-hard Mechanism Ablation (N=3)<br/>Naive Temporal Ensembling (h=8, d=0.3)<br/>Fatal Flaw: Phase-Lag Collisions (1.0 -> 0.6667)"] --> S4
-    S4["Phase 4: Hard Mode-Consistency Gate (N=3 -> N=56)<br/>Hard Gate (h=3, d=0.8, g=1.0m) cures collisions<br/>Secondary Flaw: 1-Frame Reset Spike (jerk_absmax +2.0%)"] --> S5
-    S5["Phase 5: Continuous Soft Adaptive Decay (N=56 -> Full 272/272)<br/>w_i = exp(-(m*age + k*div_i^2)), k=3.0<br/>Full 272: Comfort +1.55%, Collisions +0.54%, 8/8 Dynamics Improved"] --> S6
-    S6["Phase 6: Honest Failure-Mode Attribution & Future Work<br/>changing_lane (-0.051) -> Maneuver-Aware Gating + ONNX/TRT FP16"]
+    S1["Phase 1: Open-Loop Dynamics Guidance Scan\nGaussian-Smoothed Linear Surrogate Gradient\nlast1 @ 0.007: jy_p95 -15.0%, ADE +0.09%"]
+    S2["Phase 2: Closed-Loop Transfer Failure & 5-Way Diagnostics\nStrong Probe + Longitudinal Control + PLAN_DUMP_DIR\n+ PerfectTracking + Fixed Seed + Reduced Replan\nRoot Cause: ~0.206m Plan-to-Plan Resampling Jitter"]
+    S3["Phase 3: test14-hard Mechanism Ablation (N=3)\nNaive Temporal Ensembling (h=8, d=0.3)\nFatal Flaw: Phase-Lag Collisions (1.0 → 0.6667)"]
+    S4["Phase 4: Hard Mode-Consistency Gate (N=3 → N=56)\nHard Gate (h=3, d=0.8, g=1.0m) cures collisions\nSecondary Flaw: 1-Frame Reset Spike (jerk_absmax +2.0%)"]
+    S5["Phase 5: Continuous Soft Adaptive Decay (N=56 → Full 272/272)\nw_i = exp(-(m·age + k·div_i²)), k=3.0\nFull 272: Comfort +1.55%, Collisions +0.54%, 8/8 Dynamics Improved"]
+    S6["Phase 6: Honest Failure-Mode Attribution & Future Work\nchanging_lane (-0.051) → Maneuver-Aware Gating + ONNX/TRT FP16"]
+
+    S1 --> S2
+    S2 --> S3
+    S3 --> S4
+    S4 --> S5
+    S5 --> S6
 ```
 
 ---
@@ -26,13 +32,22 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    A["nuPlan Closed-Loop State<br/>(Ego + Agents + HD Map)"] --> B["Diffusion-Planner Encoder<br/>(Frozen Upstream Weights)"]
-    B --> C["DiT Decoder + DPM-Solver++<br/>(10-Step Sampling)"]
-    G["[New] Composable Dynamics Guidance<br/>Lateral (ay, jy) & Longitudinal (ax, jx)<br/>Configurable Time Window [t_min, t_max]"] -.-> C
-    C --> D["Raw 8s Ego Trajectory<br/>(Local -> World Frame)"]
-    D --> E["[New] Soft-Gated Temporal Ensembling<br/>w_i = exp(-(m * age + k * div_i^2))<br/>World-Frame Buffer (h=3)"]
-    E --> F["nuPlan LQR Tracker &<br/>Kinematic Bicycle Model"]
-    F --> H["Closed-Loop Metrics<br/>(PDMS + 18 Continuous Dynamics)"]
+    A["nuPlan Closed-Loop State\nEgo + Agents + HD Map"]
+    B["Diffusion-Planner Encoder\nFrozen Upstream Weights"]
+    C["DiT Decoder + DPM-Solver++\n10-Step Sampling"]
+    G["New: Composable Dynamics Guidance\nLateral (ay, jy) & Longitudinal (ax, jx)\nConfigurable Time Window"]
+    D["Raw 8s Ego Trajectory\nLocal → World Frame"]
+    E["New: Soft-Gated Temporal Ensembling\nw_i = exp(-(m·age + k·div_i²))\nWorld-Frame Buffer (h=3)"]
+    F["nuPlan LQR Tracker &\nKinematic Bicycle Model"]
+    H["Closed-Loop Metrics\nPDMS + 18 Continuous Dynamics"]
+
+    A --> B
+    B --> C
+    G -.-> C
+    C --> D
+    D --> E
+    E --> F
+    F --> H
     F --> A
 ```
 
@@ -151,6 +166,27 @@ retains ~93.5% smoothing weight under normal jitter ($d_i \approx 0.15\text{ m}$
 | `traversing_pickup_dropoff` | 20 | 0.594 (c=1.00) | 0.582 (c=1.00) | -0.012 |
 | `starting_right_turn` | 20 | 0.688 (c=0.85) | 0.672 (c=0.85) | -0.016 |
 | `changing_lane` | 20 | 0.648 (c=0.80) | 0.597 (c=0.80) | -0.051 |
+
+#### Real-Scenario Case Studies: BEV Trajectory, Plan-Layer Isolation & Bidirectional Jerk Peak Shaving
+
+1. **Real HD-Map BEV Trajectory Comparison (`a2fc81fb19985d60`, `high_lateral_acceleration`)**
+
+![Real-Scenario BEV Trajectory Comparison](../assets/img/case_bev_trajectory_comparison.png)
+![Multi-Scenario Real BEV Trajectory Gallery](../assets/img/case_bev_multi_scenario_gallery.png)
+
+- **Two Collision-Avoidance Wins + One Honest Boundary Case**: Soft-Gated TE cures tight-turn collision in `a2fc81fb19985d60` (`0.00 m → 0.36 m` min clearance, `PDMS 0.000 → 0.688`) and pickup/dropoff collision in `99e63d494deb5808` (`PDMS 0.000 → 0.609`), while `5d392fa38ff65c3f` (`changing_lane`, `0.12 m` max divergence near the right road edge) transparently visualizes the sole drivable-area regression across all 272 scenarios.
+
+2. **Plan-Layer vs. Executed Acceleration (`9891d19fd245546a`, `near_multiple_vehicles`)**
+
+![Plan-Layer vs Executed Acceleration Comfort Flip](../assets/img/case_plan_vs_exec_comfort_flip.png)
+
+- Across 149 dumped feedforward plans, the **plan-layer median stays below `+2.40 m/s²` everywhere** (`max 2.18 m/s²`), whereas **Baseline execution overshoots to `2.57 m/s²`** (`comfort=0`, `PDMS=0.872`). **Soft-Gated TE** suppresses pre-LQR resampling jitter and pulls the executed peak cleanly inside bound (**`2.39 m/s²`**, `comfort=1`, `PDMS=0.995`, `lon_jerk -23.0%`).
+
+3. **Bidirectional Jerk Peak Shaving (`high_lateral_acceleration` & `high_magnitude_speed`)**
+
+![Bidirectional Jerk Peak Shaving](../assets/img/case_jerk_peak_shaving.png)
+
+- Soft-Gated TE cures both **positive acceleration-jerk breaches** (`3e673b48bbf15727`: `4.22 → 3.60 m/s³`, `-14.7%`, `PDMS 0.562 → 0.688`) and **negative braking-jerk breaches** (`a22b2b1e04595a0e`: `-4.21 → -3.57 m/s³`, `-15.2%`, `PDMS 0.755 → 0.878`).
 
 ---
 

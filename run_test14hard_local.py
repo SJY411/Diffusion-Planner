@@ -13,7 +13,7 @@ Example usage:
   # 5-scenario baseline + Temporal Ensembling
   python run_test14hard_local.py --mode baseline --limit 5 --device cpu --temporal-ensemble
 
-  # Full 272-scenario test14-hard on RTX 5070 (after installing PyTorch cu128)
+  # Full 272-scenario test14-hard on a single-GPU CUDA environment
   python run_test14hard_local.py --mode baseline --limit 0 --device cuda
 """
 
@@ -71,6 +71,10 @@ def parse_args():
     parser.add_argument("--samp-seed", type=str, default="", help="Fixed initial noise seed (empty = random)")
     parser.add_argument("--diffusion-steps", type=int, default=10, help="DPM-Solver++ steps")
     parser.add_argument("--guidance-scale", type=float, default=None, help="Optional override for guidance_scale")
+    parser.add_argument("--onnx-dir", type=str, default="", help="Directory containing dual ONNX graphs (enables ORT backend)")
+    parser.add_argument("--onnx-precision", choices=["fp32", "fp16"], default="fp32", help="ONNX graph precision")
+    parser.add_argument("--onnx-cuda-graph", type=int, choices=[0, 1], default=1, help="Enable ORT CUDA Graph replay")
+    parser.add_argument("--onnx-tf32", type=int, choices=[0, 1], default=0, help="Enable TF32 in ORT FP32 mode")
     parser.add_argument("--dump-plan", action="store_true", help="Dump feedforward 8s plans to npz")
     parser.add_argument("--dry-run", action="store_true", help="Only print command without executing")
     return parser.parse_args()
@@ -108,6 +112,11 @@ def main():
         suffix_parts.append(f"replan{args.replan_every}")
     if args.samp_seed:
         suffix_parts.append(f"seed{args.samp_seed}")
+    if args.onnx_dir:
+        cg_tag = "cg" if args.onnx_cuda_graph else "nocg"
+        suffix_parts.append(f"onnx_{args.onnx_precision}_{cg_tag}_s{args.diffusion_steps}")
+    elif args.diffusion_steps != 10:
+        suffix_parts.append(f"pt_s{args.diffusion_steps}")
     if args.limit > 0:
         suffix_parts.append(f"n{args.limit}")
     else:
@@ -129,6 +138,11 @@ def main():
         env["PLAN_SAMP_SEED"] = str(args.samp_seed)
     if args.guidance_scale is not None:
         env["PLAN_GUIDANCE_SCALE"] = str(args.guidance_scale)
+    if args.onnx_dir:
+        env["PLAN_ONNX_DIR"] = os.path.abspath(args.onnx_dir)
+        env["PLAN_ONNX_PRECISION"] = args.onnx_precision
+        env["PLAN_ONNX_CUDA_GRAPH"] = str(args.onnx_cuda_graph)
+        env["PLAN_ONNX_TF32"] = str(args.onnx_tf32)
     if args.temporal_ensemble:
         env["PLAN_TEMPORAL_ENSEMBLE"] = "1"
         env["PLAN_TE_DECAY"] = str(args.te_decay)
