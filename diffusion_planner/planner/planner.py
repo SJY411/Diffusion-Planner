@@ -28,6 +28,12 @@ def identity(ego_state, predictions):
     return predictions
 
 
+# Process-level cache for unpicklable ONNX Runtime sessions / CUDA Graphs
+# (allows Ray workers to reuse warmed sessions across scenarios and lets
+# nuPlan's SimulationLog pickle DiffusionPlanner cleanly after each scenario).
+_ONNX_ENGINE_CACHE: Dict[Tuple, object] = {}
+
+
 def _ego_to_world_poses(ego_poses: np.ndarray, ego0_x: float, ego0_y: float, ego0_h: float) -> np.ndarray:
     """Convert [T, 3] (x, y, heading) in ego frame to world frame."""
     c, s = np.cos(ego0_h), np.sin(ego0_h)
@@ -102,6 +108,24 @@ class DiffusionPlanner(AbstractPlanner):
         self._te_step_idx = 0
         self._te_gate_triggers = 0
 
+        # Env-gated Dual-Graph ONNX Runtime deployment backend (off by default)
+        self._onnx_dir = os.environ.get("PLAN_ONNX_DIR", "").strip()
+        self._onnx_precision = os.environ.get("PLAN_ONNX_PRECISION", "fp32").strip().lower()
+        self._onnx_cuda_graph = os.environ.get("PLAN_ONNX_CUDA_GRAPH", "1").strip().lower() in ("1", "true", "yes", "on")
+        self._onnx_tf32 = os.environ.get("PLAN_ONNX_TF32", "0").strip().lower() in ("1", "true", "yes", "on")
+        self._onnx_diffusion_steps = int(os.environ.get("PLAN_DIFFUSION_STEPS", str(getattr(config, "diffusion_steps", 10))))
+        self._onnx_engine = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # Never pickle unpicklable ORT InferenceSession / CUDA Stream handles
+        state["_onnx_engine"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._onnx_engine = None
+
     def name(self) -> str:
         """
         Inherited.
@@ -153,14 +177,42 @@ class DiffusionPlanner(AbstractPlanner):
         self._te_step_idx = 0
         self._te_gate_triggers = 0
 
-        if self._ckpt_path is not None:
-            model_state_dict = self._load_checkpoint_state_dict(self._ckpt_path)
-            self._planner.load_state_dict(model_state_dict)
-        else:
-            print("load random model")
+        if self._onnx_dir:
+            # Reuse process-level cached ORT session / CUDA Graph inside each worker
+            cache_key = (
+                self._onnx_dir,
+                self._onnx_precision,
+                self._onnx_cuda_graph,
+                self._onnx_tf32,
+                self._device,
+            )
+            engine = _ONNX_ENGINE_CACHE.get(cache_key)
+            if engine is None:
+                from deploy.onnx_engine import OnnxDiffusionPlannerEngine
 
-        self._planner.eval()
-        self._planner = self._planner.to(self._device)
+                suffix = "_fp16.onnx" if self._onnx_precision == "fp16" else ".onnx"
+                enc_path = os.path.join(self._onnx_dir, f"encoder{suffix}")
+                dit_path = os.path.join(self._onnx_dir, f"dit_denoiser{suffix}")
+                engine = OnnxDiffusionPlannerEngine(
+                    encoder_onnx_path=enc_path,
+                    dit_onnx_path=dit_path,
+                    config=self._config,
+                    device=self._device,
+                    enable_cuda_graph=self._onnx_cuda_graph,
+                    use_tf32=self._onnx_tf32,
+                    fast_solver=True,
+                )
+                _ONNX_ENGINE_CACHE[cache_key] = engine
+            self._onnx_engine = engine
+        else:
+            if self._ckpt_path is not None:
+                model_state_dict = self._load_checkpoint_state_dict(self._ckpt_path)
+                self._planner.load_state_dict(model_state_dict)
+            else:
+                print("load random model")
+
+            self._planner.eval()
+            self._planner = self._planner.to(self._device)
         self._initialization = initialization
 
     def planner_input_to_model_inputs(self, planner_input: PlannerInput) -> Dict[str, torch.Tensor]:
@@ -286,7 +338,10 @@ class DiffusionPlanner(AbstractPlanner):
         inputs = self.planner_input_to_model_inputs(current_input)
 
         inputs = self.observation_normalizer(inputs)
-        _, outputs = self._planner(inputs)
+        if self._onnx_engine is not None:
+            _, outputs = self._onnx_engine.predict(inputs, diffusion_steps=self._onnx_diffusion_steps)
+        else:
+            _, outputs = self._planner(inputs)
 
         trajectory = InterpolatedTrajectory(
             trajectory=self.outputs_to_trajectory(outputs, current_input.history.ego_states)

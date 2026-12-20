@@ -1,10 +1,14 @@
-# Diffusion-Planner: Inference-Time Dynamics Guidance & Soft-Gated Temporal Ensembling
+# Diffusion-Planner: Closed-Loop Inference Optimization & Dual-Graph Static ONNX Deployment
 
 > **Attribution**: Extended from the official [ZhengYinan-AIR/Diffusion-Planner](https://github.com/ZhengYinan-AIR/Diffusion-Planner) (ICLR 2025 Oral).  
 > Original upstream README is preserved in [README_upstream.md](README_upstream.md).  
-> **Technical Deep-Dive**: [English Report](docs/closed_loop_guidance_te_report.md) | [中文详细技术报告](docs/closed_loop_guidance_te_report_zh.md)
+> **Technical Deep-Dives**:  
+> - **Closed-Loop Guidance & Soft-Gated TE**: [English Report](docs/closed_loop_guidance_te_report.md) | [中文详细技术报告](docs/closed_loop_guidance_te_report_zh.md)  
+> - **Dual-Graph ONNX Deployment & Quantization-Aware Pareto Frontier**: [English Report](docs/onnx_deployment_pareto_report.md) | [中文详细技术报告](docs/onnx_deployment_pareto_report_zh.md)
 
-This repository investigates and solves a core closed-loop deployment bottleneck of diffusion-based motion planners: **receding-horizon resampling jitter vs. multi-modal phase-lag collisions**. Purely at inference time (**zero retraining**), we implement **composable lateral/longitudinal dynamics classifier guidance**, **receding-horizon jitter diagnostics**, and **continuous soft-gated temporal ensembling**, validated progressively from N=3 mechanism ablation and N=56 4-arm ablation up to the **full 272-scenario nuPlan `test14-hard` benchmark**.
+This repository investigates and solves two core closed-loop deployment bottlenecks of diffusion-based motion planners purely at inference time (**zero retraining**):
+1. **Receding-Horizon Trajectory Quality**: Composable lateral/longitudinal dynamics classifier guidance, receding-horizon jitter diagnostics, and continuous **Soft-Gated Temporal Ensembling**;
+2. **Real-Time Deployment Acceleration & Quantization-Aware Closed-Loop Parity**: Dual-graph static ONNX export (0 `NonZero`/`If`/`ScatterND`/`Atan2`), `RouteEncoder` hoisting, zero-copy CUDA IOBinding + precomputed fast DPM-Solver++ + CUDA Graph replay (**7.5×–11.4× speedup**, P95 tail `147.8 → 6.8 ms`), validated via a **9-point Closed-Loop Pareto Frontier (612 simulations)** and **full 272/272 `test14-hard` authoritative anchor verification**.
 
 ---
 
@@ -17,7 +21,9 @@ This repository investigates and solves a core closed-loop deployment bottleneck
 | **Inference Controls** | [`decoder.py`](diffusion_planner/model/module/decoder.py), [`config.py`](diffusion_planner/utils/config.py) | Config-driven `guidance_scale` & `diffusion_steps`; env-gated `PLAN_SAMP_SEED`, `PLAN_GUIDANCE_SCALE`, `PLAN_DIFFUSION_STEPS` |
 | **Soft-Gated Temporal Ensembling** | [`planner.py`](diffusion_planner/planner/planner.py) | World-frame exponential-decay temporal ensembling with hard L2 gating (`PLAN_TE_GATE_THRESH`) and continuous **Soft Adaptive Decay** ($w = \exp(-(m \cdot \text{age} + k \cdot \text{div}^2))$, `PLAN_TE_SOFT_GATE_K`), plus `PLAN_DUMP_DIR` and `PLAN_REPLAN_EVERY` |
 | **Eval & Analysis Suite** | [`run_test14hard_local.py`](run_test14hard_local.py), [`compare_ab_results.py`](compare_ab_results.py), [`aggregate_chunked_272.py`](aggregate_chunked_272.py) | One-command `test14-hard` runner, multi-arm comparator, and chunked full-272 Macro/Micro + 18 continuous dynamics aggregator |
-| **Technical Report** | [`docs/closed_loop_guidance_te_report.md`](docs/closed_loop_guidance_te_report.md) | Mechanism ablation (N=3), 4-arm ablation (N=56), full 272/272 benchmark, and failure-mode attribution |
+| **Dual-Graph Static ONNX Deployment** | [`deploy/export_onnx.py`](deploy/export_onnx.py), [`deploy/onnx_engine.py`](deploy/onnx_engine.py), [`planner.py`](diffusion_planner/planner/planner.py) | Splits `encoder.onnx` (hoisted `RouteEncoder`) + `dit_denoiser.onnx` (0 dynamic ops, FP32 & mixed FP16); zero-copy CUDA IOBinding, non-null CUDA stream isolation, precomputed Fast DPM-Solver++, CUDA Graph replay, env-gated `PLAN_ONNX_DIR` |
+| **Deployment Verification & Pareto Suite** | [`deploy/profile_pytorch.py`](deploy/profile_pytorch.py), [`deploy/verify_parity.py`](deploy/verify_parity.py), [`deploy/benchmark_latency.py`](deploy/benchmark_latency.py), [`deploy/run_pareto_sweep.py`](deploy/run_pareto_sweep.py), [`deploy/analyze_pareto.py`](deploy/analyze_pareto.py), [`deploy/run_272_anchor.py`](deploy/run_272_anchor.py) | PyTorch FP32 bottleneck profiling, 2-level numerical parity (`0.018 mm`), latency ablation & step sweep, 9-point closed-loop Pareto sweep & 272-scenario anchor runner |
+| **Technical Reports** | [`docs/closed_loop_guidance_te_report.md`](docs/closed_loop_guidance_te_report.md), [`docs/onnx_deployment_pareto_report.md`](docs/onnx_deployment_pareto_report.md) | Bilingual deep-dives covering mechanism ablations, 9-point quantization-aware Pareto frontier, and full 272/272 benchmarks |
 
 All modifications are **config/env-gated and off by default**, preserving 100% backward compatibility with the upstream baseline.
 
@@ -28,14 +34,24 @@ All modifications are **config/env-gated and off by default**, preserving 100% b
 ![Full 272-Scenario test14-hard Results](assets/img/test14hard_272_results.png)
 
 ### 1. Full `test14-hard` Benchmark (N=272/272, 100% Coverage, Official Macro-Average)
-| Method | `score` | `comfort` | `collisions` | `progress` | `TTC` | `jerk_absmax` | `lon_jerk_absmax` | `yaw_acc_p95` |
+| Method | P50 / P95 (ms) | Speedup | `score` | `comfort` | `collisions` | `drivable` | `jerk_p95` | `lon_jerk_p95` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `baseline` | 0.7617 | 0.9113 | 0.8785 | 0.9815 | 0.7833 | 1.3824 | 1.6561 | 0.0880 |
-| **`te_soft_gate (h=3, d=0.8, k=3.0)`** | **0.7628 (+0.11%)** | **0.9268 (+1.55%)** | **0.8839 (+0.54%)** | **0.9851 (+0.36%)** | **0.7839 (+0.06%)** | **1.3776 (-0.35%)** | **1.6461 (-0.60%)** | **0.0868 (-1.36%)** |
+| `baseline` *(PyTorch FP32, s=10)* | 55.45 / 147.78 | 1.00× | 0.7617 | 0.9113 | 0.8785 | 0.9571 | 0.7872 | 0.9334 |
+| `te_soft_gate (h=3, d=0.8, k=3.0)` | 55.45 / 147.78 | 1.00× | 0.7628 (+0.11%) | 0.9268 (+1.55%) | 0.8839 (+0.54%) | 0.9536 | 0.7858 | 0.9310 |
+| **`ORT FP32 (IEEE) + CUDA Graph (s=5)` ★** | **4.87 / 6.81** | **11.39×** | **0.7769 (+1.52%)** | **0.9268 (+1.55%)** | **0.8904 (+1.19%)** | **0.9607 (+0.36%)** | **0.7589 (-3.6%)** | 0.9064 (-2.9%) |
+| `ORT FP32 (s=5) + Soft-Gate TE` | **4.87 / 6.81** | **11.39×** | **0.7724 (+1.07%)** | **0.9303 (+1.90%)** | 0.8839 (+0.54%) | **0.9607 (+0.36%)** | 0.7616 (-3.3%) | **0.8952 (-4.1%)** |
 
-- **Comfort + Safety Joint Gain**: Improves full-split comfort by **+1.55%** and collision avoidance by **+0.54%** while strictly reducing all 8 peak/p95 dynamics metrics (strongest gains on `high_lateral_acceleration: +4.1%`, `behind_long_vehicle: +1.8%`, `low_magnitude_speed: +1.6%`, `near_multiple_vehicles: 100% comfort`).
+- **Speed + Safety + Comfort Triple Win (`ORT FP32 + CUDA Graph @ s=5`)**: Delivers **11.39× speedup** (`205 Hz`, P95 tail reduced **21.7×**) while simultaneously raising full-272 Macro PDMS by **+1.52%** (`0.7617 → 0.7769`), collisions by **+1.19%**, comfort by **+1.55%**, and reversing `changing_lane` (`0.648 → 0.683`, `+3.5%`) without temporal-buffer phase lag.
 
-### 2. Scaled 4-Arm Ablation (N=56, All 14 Hard Scenario Types)
+### 2. Quantization-Aware Closed-Loop Pareto Frontier (N=68 × 9 = 612 Simulations, `seed=42`)
+
+![Diffusion-Planner Quantization-Aware Closed-Loop Pareto Frontier](assets/img/p1_pareto_latency_vs_pdms_jerk.png)
+
+- **Bit-Exact Zero-Drop Alignment (`ORT FP32 + CUDA Graph @ s=10`)**: Achieves **7.48× speedup** (`55.45 → 7.41 ms`) with **0.018 mm** 11-step ADE parity and **4-decimal identical closed-loop scores** (`PDMS 0.7771 vs 0.7771`, `Δ = 0.0000`).
+- **FP16 NFE Error Amplification**: Despite `0.999996` single-step cosine similarity, FP16 closed-loop drop grows monotonically with denoising steps (`+0.0002` at `s=2` → `-0.0198` at `s=10`, raising LQR Jerk exceedance `4.4% → 5.9%`).
+- **Safety Cliff Below `s=5`**: Reducing steps to `s=4/2` induces a `-1.6% ~ -1.8%` collision drop due to over-smoothed mean-seeking predictions, isolating `s=5` (`4.87 ms`) as the safety-constrained Pareto knee. See full ablation tables in [`docs/onnx_deployment_pareto_report.md`](docs/onnx_deployment_pareto_report.md).
+
+### 3. Scaled 4-Arm Ablation (N=56, All 14 Hard Scenario Types)
 
 ![Soft Adaptive Decay Mechanism and 4-Arm Ablation](assets/img/soft_gate_mechanism_ablation.png)
 | Method | `score` | `collisions` | `drivable` | `comfort` | `TTC` | `jerk_absmax` | `lon_acc_p95` | `yaw_rate_p95` |
@@ -45,14 +61,14 @@ All modifications are **config/env-gated and off by default**, preserving 100% b
 | `te_hard_gate (h=3, d=0.8, g=1.0m)` | 0.7133 | **0.8571** | 0.9464 | 0.8750 | **0.7857** | 1.4237 | 1.4135 | 0.1338 |
 | **`te_soft_gate (h=3, d=0.8, k=3.0)`** | **0.7356 (+2.00%)** | **0.8571** | **0.9643 (+1.79%)** | **0.9107 (+1.78%)** | **0.7857** | **1.3954** | **1.4080** | **0.1332** |
 
-### 3. Mechanism Ablation (N=3): Curing Phase-Lag Collisions in Temporal Ensembling
+### 4. Mechanism Ablation (N=3): Curing Phase-Lag Collisions in Temporal Ensembling
 | Method | `score` | `collisions` | `jerk_p90` | `lon_acc_p90` |
 | :--- | :---: | :---: | :---: | :---: |
 | `baseline` | 0.5410 | 1.0000 | 0.2973 | 0.3086 |
 | `te_naive (h=8, d=0.3)` | 0.3183 | 0.6667 | 0.2782 | 0.2453 |
 | **`te_hard_gate (h=3, d=0.8, gate=1.0m)`** | **0.5413** | **1.0000** | **0.2866 (-3.6%)** | **0.2854 (-7.5%)** |
 
-### 4. Real-Scenario Closed-Loop Case Studies (BEV Trajectory, Plan-Layer Isolation & Jerk Peak Shaving)
+### 5. Real-Scenario Closed-Loop Case Studies (BEV Trajectory, Plan-Layer Isolation & Jerk Peak Shaving)
 
 ![Real-Scenario BEV Trajectory Comparison](assets/img/case_bev_trajectory_comparison.png)
 ![Multi-Scenario Real BEV Trajectory Gallery](assets/img/case_bev_multi_scenario_gallery.png)
@@ -89,4 +105,12 @@ python run_test14hard_local.py --mode baseline --limit 56 --device cuda --worker
 # 4. Compare single runs or aggregate chunked full-272 runs
 python compare_ab_results.py --per-type --run baseline:<exp_dir_1> --run te_soft_gate:<exp_dir_2>
 python aggregate_chunked_272.py --arm baseline_272:<p1>,<p2>,<p3>,<p4> --arm te_soft_272:<p1>,<p2>,<p3>,<p4>
+
+# 5. Dual-graph static ONNX export, parity check, latency benchmark & closed-loop Pareto sweep
+python deploy/export_onnx.py --out-dir deploy/artifacts --opset 17
+python deploy/verify_parity.py --onnx-dir deploy/artifacts
+python deploy/benchmark_latency.py --warmup 30 --iters 150
+python deploy/run_pareto_sweep.py --scenario-filter test14-hard-part1 --samp-seed 42
+python deploy/analyze_pareto.py
+python deploy/run_272_anchor.py
 ```
