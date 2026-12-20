@@ -104,6 +104,15 @@ class DiffusionPlanner(AbstractPlanner):
         self._te_gate_thresh = float(os.environ.get("PLAN_TE_GATE_THRESH", "0.0"))
         self._te_soft_gate_k = float(os.environ.get("PLAN_TE_SOFT_GATE_K", "0.0"))
         self._te_gate_horizon = max(1, int(os.environ.get("PLAN_TE_GATE_HORIZON", "20")))
+        # Frenet-Decoupled Lon/Lat Adaptive Soft Gating (P2):
+        # Projects history residuals onto the fresh plan's local tangent (lon) & normal (lat)
+        # frame so longitudinal comfort smoothing and lateral lane-change agility are decoupled.
+        te_frenet_flag = os.environ.get("PLAN_TE_FRENET_DECOUPLED", "0").strip().lower()
+        self._te_frenet_decoupled = te_frenet_flag in ("1", "true", "yes", "on")
+        self._te_lat_decay = float(os.environ.get("PLAN_TE_LAT_DECAY", "0.8"))
+        self._te_lat_k = float(os.environ.get("PLAN_TE_LAT_K", "20.0"))
+        self._te_alpha_lat = float(os.environ.get("PLAN_TE_ALPHA_LAT", "8.0"))
+        self._te_alpha_launch = float(os.environ.get("PLAN_TE_ALPHA_LAUNCH", "2.0"))
         self._te_buffer: Deque[Tuple[int, np.ndarray]] = deque(maxlen=self._te_history_len)
         self._te_step_idx = 0
         self._te_gate_triggers = 0
@@ -251,43 +260,125 @@ class DiffusionPlanner(AbstractPlanner):
         self._te_buffer.append((cur_step, cur_world))
         self._te_step_idx += 1
 
-        # Precompute per-entry soft adaptive decay penalties based on near-term divergence
-        entry_weights = []
+        if not self._te_frenet_decoupled:
+            # Precompute per-entry soft adaptive decay penalties based on near-term divergence
+            entry_weights = []
+            for past_step, past_world in self._te_buffer:
+                age = cur_step - past_step
+                soft_penalty = 0.0
+                if self._te_soft_gate_k > 0.0 and age > 0:
+                    overlap = min(self._te_gate_horizon, cur_world.shape[0], past_world.shape[0] - age)
+                    if overlap > 0:
+                        diff_xy = cur_world[:overlap, :2] - past_world[age : age + overlap, :2]
+                        max_div = float(np.linalg.norm(diff_xy, axis=-1).max())
+                        soft_penalty = self._te_soft_gate_k * (max_div ** 2)
+                w = float(np.exp(-(self._te_decay * age + soft_penalty)))
+                entry_weights.append((past_step, past_world, w))
+
+            T = predictions.shape[0]
+            fused_world = np.zeros_like(cur_world)
+
+            for k in range(T):
+                target_global_step = cur_step + k + 1
+                w_sum = 0.0
+                x_acc = 0.0
+                y_acc = 0.0
+                cos_acc = 0.0
+                sin_acc = 0.0
+
+                for past_step, past_world, w in entry_weights:
+                    past_k = target_global_step - past_step - 1
+                    if 0 <= past_k < past_world.shape[0]:
+                        px, py, ph = past_world[past_k]
+                        x_acc += w * px
+                        y_acc += w * py
+                        cos_acc += w * np.cos(ph)
+                        sin_acc += w * np.sin(ph)
+                        w_sum += w
+
+                fused_world[k, 0] = x_acc / w_sum
+                fused_world[k, 1] = y_acc / w_sum
+                fused_world[k, 2] = np.arctan2(sin_acc, cos_acc)
+
+            return _world_to_ego_poses(fused_world, ego0_x, ego0_y, ego0_h)
+
+        # ------------------------------------------------------------------
+        # P2: Frenet-Decoupled Longitudinal / Lateral Adaptive Soft Gating
+        # ------------------------------------------------------------------
+        yaw_rate = abs(float(ego0.dynamic_car_state.angular_velocity))
+        ego_v = float(ego0.dynamic_car_state.speed)
+        ego_lon_acc = float(ego0.dynamic_car_state.rear_axle_acceleration_2d.x)
+
+        lat_h = min(self._te_gate_horizon, predictions.shape[0])
+        plan_lat_exc = float(np.max(np.abs(predictions[:lat_h, 1]))) if lat_h > 0 else 0.0
+        # Deadzone tuned above straight-road noise (|yr|<=0.04 rad/s, 2s lat<=0.45m)
+        # so straight cruising stays identical to IsoTE while lane changes release lag early.
+        m_lat = max(0.0, yaw_rate - 0.04) + 0.5 * max(0.0, plan_lat_exc - 0.45)
+
+        # Only boost lon decay during non-braking low-speed launch (protects stopping behind lead)
+        m_launch = max(0.0, 1.8 - ego_v) if ego_lon_acc >= -0.2 else 0.0
+
+        eff_lon_decay = self._te_decay + self._te_alpha_launch * m_launch
+        eff_lat_decay = self._te_lat_decay + self._te_alpha_lat * m_lat
+
+        # Local tangent/normal unit vectors along the current fresh plan in world frame
+        T = predictions.shape[0]
+        tang_x = np.cos(cur_world[:, 2])
+        tang_y = np.sin(cur_world[:, 2])
+        norm_x = -tang_y
+        norm_y = tang_x
+
+        decoupled_entries = []
         for past_step, past_world in self._te_buffer:
             age = cur_step - past_step
-            soft_penalty = 0.0
-            if self._te_soft_gate_k > 0.0 and age > 0:
-                overlap = min(self._te_gate_horizon, cur_world.shape[0], past_world.shape[0] - age)
+            pen_lon = 0.0
+            pen_lat = 0.0
+            if age > 0:
+                overlap = min(self._te_gate_horizon, T, past_world.shape[0] - age)
                 if overlap > 0:
-                    diff_xy = cur_world[:overlap, :2] - past_world[age : age + overlap, :2]
-                    max_div = float(np.linalg.norm(diff_xy, axis=-1).max())
-                    soft_penalty = self._te_soft_gate_k * (max_div ** 2)
-            w = float(np.exp(-(self._te_decay * age + soft_penalty)))
-            entry_weights.append((past_step, past_world, w))
+                    dx = past_world[age : age + overlap, 0] - cur_world[:overlap, 0]
+                    dy = past_world[age : age + overlap, 1] - cur_world[:overlap, 1]
+                    ds = dx * tang_x[:overlap] + dy * tang_y[:overlap]
+                    dn = dx * norm_x[:overlap] + dy * norm_y[:overlap]
+                    if self._te_soft_gate_k > 0.0:
+                        pen_lon = self._te_soft_gate_k * float(np.max(ds ** 2))
+                    if self._te_lat_k > 0.0:
+                        pen_lat = self._te_lat_k * float(np.max(dn ** 2))
+            w_lon = float(np.exp(-(eff_lon_decay * age + pen_lon)))
+            w_lat = float(np.exp(-(eff_lat_decay * age + pen_lat)))
+            decoupled_entries.append((past_step, past_world, w_lon, w_lat))
 
-        T = predictions.shape[0]
         fused_world = np.zeros_like(cur_world)
-
         for k in range(T):
             target_global_step = cur_step + k + 1
-            w_sum = 0.0
-            x_acc = 0.0
-            y_acc = 0.0
+            cx, cy = cur_world[k, 0], cur_world[k, 1]
+            tx, ty = tang_x[k], tang_y[k]
+            nx, ny = norm_x[k], norm_y[k]
+
+            w_lon_sum = 0.0
+            w_lat_sum = 0.0
+            ds_acc = 0.0
+            dn_acc = 0.0
             cos_acc = 0.0
             sin_acc = 0.0
 
-            for past_step, past_world, w in entry_weights:
+            for past_step, past_world, w_lon, w_lat in decoupled_entries:
                 past_k = target_global_step - past_step - 1
                 if 0 <= past_k < past_world.shape[0]:
                     px, py, ph = past_world[past_k]
-                    x_acc += w * px
-                    y_acc += w * py
-                    cos_acc += w * np.cos(ph)
-                    sin_acc += w * np.sin(ph)
-                    w_sum += w
+                    dx = px - cx
+                    dy = py - cy
+                    ds_acc += w_lon * (dx * tx + dy * ty)
+                    dn_acc += w_lat * (dx * nx + dy * ny)
+                    w_lon_sum += w_lon
+                    w_lat_sum += w_lat
+                    cos_acc += w_lat * np.cos(ph)
+                    sin_acc += w_lat * np.sin(ph)
 
-            fused_world[k, 0] = x_acc / w_sum
-            fused_world[k, 1] = y_acc / w_sum
+            ds_bar = ds_acc / w_lon_sum
+            dn_bar = dn_acc / w_lat_sum
+            fused_world[k, 0] = cx + ds_bar * tx + dn_bar * nx
+            fused_world[k, 1] = cy + ds_bar * ty + dn_bar * ny
             fused_world[k, 2] = np.arctan2(sin_acc, cos_acc)
 
         return _world_to_ego_poses(fused_world, ego0_x, ego0_y, ego0_h)
