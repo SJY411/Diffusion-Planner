@@ -1,16 +1,18 @@
-# Diffusion-Planner: Closed-Loop Inference Optimization & Dual-Graph Static ONNX Deployment
+# Diffusion-Planner: Closed-Loop Inference Optimization, Static ONNX Deployment & LoRA Post-Training
 
 > **Attribution**: Extended from the official [ZhengYinan-AIR/Diffusion-Planner](https://github.com/ZhengYinan-AIR/Diffusion-Planner) (ICLR 2025 Oral).  
 > Original upstream README is preserved in [README_upstream.md](README_upstream.md).  
 > **Technical Deep-Dives**:  
 > - **P0 — Closed-Loop Guidance & Soft-Gated TE**: [English Report](docs/closed_loop_guidance_te_report.md) | [中文详细技术报告](docs/closed_loop_guidance_te_report_zh.md)  
 > - **P1 — Dual-Graph ONNX Deployment & Quantization-Aware Pareto Frontier**: [English Report](docs/onnx_deployment_pareto_report.md) | [中文详细技术报告](docs/onnx_deployment_pareto_report_zh.md)  
-> - **P2 — Maneuver-Aware Frenet-Decoupled Adaptive Soft Gating**: [English Report](docs/p2_frenet_adaptive_gating_report.md) | [中文详细技术报告](docs/p2_frenet_adaptive_gating_report_zh.md)
+> - **P2 — Maneuver-Aware Frenet-Decoupled Adaptive Soft Gating**: [English Report](docs/p2_frenet_adaptive_gating_report.md) | [中文详细技术报告](docs/p2_frenet_adaptive_gating_report_zh.md)  
+> - **P3 — DiT Decoder LoRA Post-Training, Zero-Overhead ONNX Merge & Trip-Disjoint Held-Out Eval**: [English Report](docs/p3_dit_lora_post_training_report.md) | [中文详细技术报告](docs/p3_dit_lora_post_training_report_zh.md)
 
-This repository investigates and solves three core closed-loop deployment bottlenecks of diffusion-based motion planners purely at inference time (**zero retraining**):
-1. **Receding-Horizon Trajectory Quality (P0)**: Composable lateral/longitudinal dynamics classifier guidance, receding-horizon jitter diagnostics, and continuous **Soft-Gated Temporal Ensembling**;
-2. **Real-Time Deployment Acceleration & Quantization-Aware Closed-Loop Parity (P1)**: Dual-graph static ONNX export (0 `NonZero`/`If`/`ScatterND`/`Atan2`), `RouteEncoder` hoisting, zero-copy CUDA IOBinding + precomputed fast DPM-Solver++ + CUDA Graph replay (**7.5×–11.4× speedup**, P95 tail `147.8 → 6.8 ms`), validated via a **9-point Closed-Loop Pareto Frontier (612 simulations)** and **full 272/272 `test14-hard` authoritative anchor verification**;
-3. **Maneuver-Aware Frenet-Decoupled Adaptive Soft Gating (P2)**: Projects historical trajectory residuals onto the fresh plan's local tangent/normal (Frenet) basis with orthogonal kinematic decay weights, resolving isotropic TE's `changing_lane` phase lag (`+3.8%`) and `following_lane_with_lead` regression (`+6.2%`) to achieve the **overall #1 full-272 PDMS (`0.7772`), Comfort (`0.9339`), and TTC (`0.7916`) at `4.87 ms` (`205 Hz`)**.
+This repository investigates and solves four core closed-loop deployment & post-training bottlenecks of diffusion-based motion planners:
+1. **Receding-Horizon Trajectory Quality (P0, zero retraining)**: Composable lateral/longitudinal dynamics classifier guidance, receding-horizon jitter diagnostics, and continuous **Soft-Gated Temporal Ensembling**;
+2. **Real-Time Deployment Acceleration & Quantization-Aware Closed-Loop Parity (P1, zero retraining)**: Dual-graph static ONNX export (0 `NonZero`/`If`/`ScatterND`/`Atan2`), `RouteEncoder` hoisting, zero-copy CUDA IOBinding + precomputed fast DPM-Solver++ + CUDA Graph replay (**7.5×–11.4× speedup**, P95 tail `147.8 → 6.8 ms`), validated via a **9-point Closed-Loop Pareto Frontier (612 simulations)** and **full 272/272 `test14-hard` authoritative anchor verification**;
+3. **Maneuver-Aware Frenet-Decoupled Adaptive Soft Gating (P2, zero retraining)**: Projects historical trajectory residuals onto the fresh plan's local tangent/normal (Frenet) basis with orthogonal kinematic decay weights, resolving isotropic TE's `changing_lane` phase lag (`+3.8%`) and `following_lane_with_lead` regression (`+6.2%`) to achieve the **overall #1 full-272 PDMS (`0.7772`), Comfort (`0.9339`), and TTC (`0.7916`) at `4.87 ms` (`205 Hz`)**;
+4. **DiT Decoder Lightweight LoRA Post-Training & `+0.00 ms` Static ONNX Merge (P3)**: Freezes `Encoder` + hoisted `RouteEncoder` (bit-reusing `encoder.onnx`), injects native `LoRAMultiheadAttention` + `LoRALinear` (`90,144` params = `1.47%`), leverages P1's `4.87 ms` engine to self-mine `12,344` rollouts strictly on **Trip-Disjoint** Train logs, cures closed-loop covariate shift (`StatePerturbation`) and under-steering reward hacking (`Trust-Region Geo-Safety DPO`), algebraically folds weights back into the 726-node `dit_denoiser.onnx` (`+0.00 ms` overhead, `6.79e-6` parity), and achieves **#1 `no_ego_at_fault_collisions` (`0.9152`, `+2.23%` vs PyTorch Base)** and **`+2.98%` comfort (`0.9375`)** on **109 unseen Trip-Disjoint `test14-hard` scenarios**.
 
 ---
 
@@ -25,7 +27,8 @@ This repository investigates and solves three core closed-loop deployment bottle
 | **Eval & Analysis Suite** | [`run_test14hard_local.py`](run_test14hard_local.py), [`compare_ab_results.py`](compare_ab_results.py), [`aggregate_chunked_272.py`](aggregate_chunked_272.py) | One-command `test14-hard` runner, multi-arm comparator, and chunked full-272 Macro/Micro + 18 continuous dynamics aggregator |
 | **Dual-Graph Static ONNX Deployment** | [`deploy/export_onnx.py`](deploy/export_onnx.py), [`deploy/onnx_engine.py`](deploy/onnx_engine.py), [`planner.py`](diffusion_planner/planner/planner.py) | Splits `encoder.onnx` (hoisted `RouteEncoder`) + `dit_denoiser.onnx` (0 dynamic ops, FP32 & mixed FP16); zero-copy CUDA IOBinding, non-null CUDA stream isolation, precomputed Fast DPM-Solver++, CUDA Graph replay, env-gated `PLAN_ONNX_DIR` |
 | **Deployment Verification & Pareto Suite** | [`deploy/profile_pytorch.py`](deploy/profile_pytorch.py), [`deploy/verify_parity.py`](deploy/verify_parity.py), [`deploy/benchmark_latency.py`](deploy/benchmark_latency.py), [`deploy/run_pareto_sweep.py`](deploy/run_pareto_sweep.py), [`deploy/analyze_pareto.py`](deploy/analyze_pareto.py), [`deploy/run_272_anchor.py`](deploy/run_272_anchor.py), [`deploy/run_p2_272_anchor.py`](deploy/run_p2_272_anchor.py), [`deploy/plot_p2_ablation.py`](deploy/plot_p2_ablation.py) | PyTorch FP32 bottleneck profiling, 2-level numerical parity (`0.018 mm`), latency ablation & step sweep, 9-point closed-loop Pareto sweep, and full-272 P1/P2 anchor runners |
-| **Technical Reports** | [`docs/closed_loop_guidance_te_report.md`](docs/closed_loop_guidance_te_report.md), [`docs/onnx_deployment_pareto_report.md`](docs/onnx_deployment_pareto_report.md), [`docs/p2_frenet_adaptive_gating_report.md`](docs/p2_frenet_adaptive_gating_report.md) | Bilingual deep-dives covering mechanism ablations, 9-point quantization-aware Pareto frontier, Frenet-decoupled adaptive gating, and full 272/272 benchmarks |
+| **DiT LoRA Post-Training & Merge (P3)** | [`diffusion_planner/lora/dit_lora.py`](diffusion_planner/lora/dit_lora.py), [`deploy/p3_build_split.py`](deploy/p3_build_split.py), [`deploy/p3_prepare_cache.py`](deploy/p3_prepare_cache.py), [`deploy/p3_mine_dpo_pairs.py`](deploy/p3_mine_dpo_pairs.py), [`deploy/p3_train_lora.py`](deploy/p3_train_lora.py), [`deploy/p3_benchmark_zero_overhead.py`](deploy/p3_benchmark_zero_overhead.py), [`deploy/run_p3_heldout_eval.py`](deploy/run_p3_heldout_eval.py), [`deploy/p3_compare_heldout.py`](deploy/p3_compare_heldout.py), [`deploy/plot_p3_results.py`](deploy/plot_p3_results.py) | Native PyTorch `LoRAMultiheadAttention` + `LoRALinear` (`90.1K` params, `1.47%`), exact algebraic weight merge (`7.15e-7` diff, `+0.00 ms` ONNX overhead), P1-accelerated self-rollout DPO mining, Trust-Region Geo-Safety DPO + `StatePerturbation` recovery, and strict Trip-Disjoint Held-Out 109 verification |
+| **Technical Reports** | [`docs/closed_loop_guidance_te_report.md`](docs/closed_loop_guidance_te_report.md), [`docs/onnx_deployment_pareto_report.md`](docs/onnx_deployment_pareto_report.md), [`docs/p2_frenet_adaptive_gating_report.md`](docs/p2_frenet_adaptive_gating_report.md), [`docs/p3_dit_lora_post_training_report.md`](docs/p3_dit_lora_post_training_report.md) | Bilingual deep-dives covering mechanism ablations, 9-point quantization-aware Pareto frontier, Frenet-decoupled adaptive gating, DiT LoRA + Diffusion-DPO post-training, and full 272/272 + Held-Out 109 benchmarks |
 
 All modifications are **config/env-gated and off by default**, preserving 100% backward compatibility with the upstream baseline.
 
@@ -48,7 +51,23 @@ All modifications are **config/env-gated and off by default**, preserving 100% b
 
 - **Pareto-Dominant Full-272 Best (`ORT FP32 s=5 + Frenet-P2`)**: Runs at **`4.87 ms` (`11.39×`, `205 Hz`, P95 tail reduced `21.7×`, `+0.46 ms` Python CPU TE)** while achieving the **highest overall Macro PDMS (`0.7772`)**, **highest Comfort (`0.9339`, `+2.26%`)**, **highest TTC (`0.7916`, `+0.83%`)**, **lowest longitudinal acceleration extremes (`lon_acc_absmax -3.3%`, `p95 -2.6%`)**, and recovering isotropic TE's `changing_lane` (`0.627 → 0.665`, `+3.8%`) and `following_lane_with_lead` (`0.917 → 0.979`, `+6.2%`) regressions. See [`docs/p2_frenet_adaptive_gating_report.md`](docs/p2_frenet_adaptive_gating_report.md).
 
-### 2. Quantization-Aware Closed-Loop Pareto Frontier (N=68 × 9 = 612 Simulations, `seed=42`)
+### 2. P3 DiT Decoder LoRA Post-Training & `+0.00 ms` Static ONNX Merge (Strict Trip-Disjoint Held-Out N=109)
+
+![P3 DiT LoRA Training Dynamics, Held-Out 109 Comparison & Zero-Overhead Merge](assets/img/p3_lora_dpo_training_and_heldout.png)
+
+| Arm (Strict Trip-Disjoint Held-Out 109, Official Macro) | P50 (ms) | `score` | `collisions` | `comfort` | `drivable` | `progress` | `jerk_absmax` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `base_pt_s10` *(PyTorch FP32, s=10)* | 55.45 | 0.7591 | 0.8929 | 0.9077 | 0.9554 | **0.9034** | 1.2217 |
+| `base_ort_s5` *(P1 Static ONNX, s=5)* | 4.89 | **0.7813** | 0.9107 | 0.9286 | **0.9643** | 0.9001 | 1.1720 |
+| `p2_ort_s5_frenet` *(P2 + Frenet TE)* | 4.89 | 0.7796 | 0.9062 | **0.9464** | **0.9643** | 0.9000 | 1.1742 |
+| `p3_dpo_s5` *(v1 ablation: no `StatePerturbation` + comfort DPO)* | 4.74 | 0.7139 | 0.8750 | 0.9315 | 0.9196 | 0.8592 | 1.1964 |
+| `p3_v2_sft_aug_s5` *(v2 control: `StatePerturbation` + non-damping physics)* | 4.74 | 0.7714 | 0.9107 | 0.9375 | 0.9554 | 0.9015 | 1.1715 |
+| **`p3_v2_dpo_tr_s5` (v2 Trust-Region Geo-Safety DPO, merged ONNX)** | **4.74** *(+0.00 ms)* | **0.7718** | **0.9152 (#1)** | **0.9375** | 0.9554 | 0.9012 | **1.1642 (#1)** |
+
+- **Zero-Overhead Weight Merge**: Folding `90,144` LoRA params (`1.47%`, `370.5 KB`) into base DiT preserves the exact 726-node `15.97 MB` `dit_denoiser.onnx` (`merge diff 7.15e-7`, `ORT parity 6.79e-6`, `4.74 ms` vs `4.89 ms` Base) while bit-reusing P1's `encoder.onnx`.
+- **Closed-Loop Failure Cure (`+5.79%` v1 → v2)**: Restoring `StatePerturbation(0.5)` and replacing comfort-dominated pairs with `690` hard collision/lateral-drift pairs under Trust-Region KL (`w_ref=1.5`) cured under-steering reward hacking and delivered **#1 `no_ego_at_fault_collisions` (`0.9152`)** and **lowest `jerk_absmax` (`1.1642`)**. See [`docs/p3_dit_lora_post_training_report.md`](docs/p3_dit_lora_post_training_report.md).
+
+### 3. Quantization-Aware Closed-Loop Pareto Frontier (N=68 × 9 = 612 Simulations, `seed=42`)
 
 ![Diffusion-Planner Quantization-Aware Closed-Loop Pareto Frontier](assets/img/p1_pareto_latency_vs_pdms_jerk.png)
 
@@ -122,4 +141,17 @@ python deploy/run_272_anchor.py
 # 6. P2 Maneuver-Aware Frenet-Decoupled Adaptive Soft Gating full-272 verification & figure
 python deploy/run_p2_272_anchor.py
 python deploy/plot_p2_ablation.py
+
+# 7. P3 DiT LoRA post-training, zero-overhead ONNX merge & Trip-Disjoint Held-Out 109 eval
+python deploy/p3_build_split.py
+python deploy/test_p3_lora_merge.py
+python deploy/p3_prepare_cache.py --workers 8 --out-dir /path/to/p3_cache
+python deploy/p3_mine_dpo_pairs.py --cache-dir /path/to/p3_cache --k-samples 4 --diffusion-steps 5
+python deploy/p3_train_lora.py --mode dpo --run-name p3_v2_dpo_tr \
+    --epochs 8 --batch-size 64 --lr 3e-5 --min-lr 5e-6 \
+    --augment-prob 0.5 --no-abs-damping --dpo-geo-safety-only \
+    --dpo-beta 0.5 --w-dpo 0.15 --w-sft 1.0 --w-nb 0.4 --w-ref 1.5 --w-kin 0.03 --w-col 0.8
+python deploy/p3_benchmark_zero_overhead.py
+python deploy/run_p3_heldout_eval.py --arm-id p3_v2_dpo_tr_s5 --onnx-dir deploy/artifacts/p3_runs/p3_v2_dpo_tr/onnx --diffusion-steps 5
+python deploy/plot_p3_results.py
 ```

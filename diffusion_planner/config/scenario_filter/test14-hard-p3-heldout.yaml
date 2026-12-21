@@ -1,0 +1,139 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: all
+scenario_types:
+  - behind_long_vehicle
+  - changing_lane
+  - following_lane_with_lead
+  - high_lateral_acceleration
+  - high_magnitude_speed
+  - low_magnitude_speed
+  - near_multiple_vehicles
+  - starting_left_turn
+  - starting_right_turn
+  - starting_straight_traffic_light_intersection_traversal
+  - stationary_in_traffic
+  - stopping_with_lead
+  - traversing_pickup_dropoff
+  - waiting_for_pedestrian_to_cross
+scenario_tokens:
+  - "4836b2dd09895237"
+  - "f3702a1cc1cb5c64"
+  - "96c975c46cac5a49"
+  - "8a29aecff22b5657"
+  - "990551bed2555351"
+  - "014ad27ed9da5b86"
+  - "e7b473cea10954cb"
+  - "5d392fa38ff65c3f"
+  - "59199b4d340558b4"
+  - "b87bd5af8ff75bc5"
+  - "cb0c11da557650db"
+  - "96074214b9645952"
+  - "2e56997063c057a0"
+  - "4236a1f3c9e35f9d"
+  - "094db8d50cf95250"
+  - "c6277e74a4f054a7"
+  - "0d3490827eb45df7"
+  - "5a79cd2161c754c9"
+  - "ff4d69f4dd0c5474"
+  - "e8ec64ceb6d050ff"
+  - "d13124fa683654b4"
+  - "35c3787707ce5deb"
+  - "6ff0d0bb90d852b9"
+  - "a2fc81fb19985d60"
+  - "6d0875dbcec45b3a"
+  - "75d56d4c7b6f5013"
+  - "9a92b5bf8d735034"
+  - "68e943391ab65773"
+  - "3e673b48bbf15727"
+  - "3f9e713baeec55a9"
+  - "11f773b0b19055e9"
+  - "0a2be0a8f9c75775"
+  - "a9407c1ea38959d5"
+  - "88ac8fc4c8b25a22"
+  - "070345fd69165e11"
+  - "56cdd36746c85788"
+  - "420653bda4b2575b"
+  - "35265fcdd0be5579"
+  - "c136ba64909b5ffe"
+  - "840f360aea765a57"
+  - "63aa10eaed9f53c5"
+  - "b1cef3eeb5445447"
+  - "37947d83063255ea"
+  - "ff02a16ae6c95a42"
+  - "3454842a96ef511e"
+  - "6bdb5f343c355f98"
+  - "c9f1e5d3c8325ac4"
+  - "d63776b80fbd5d4b"
+  - "7f7cd65cacff5f22"
+  - "1796b59d5f16581f"
+  - "e0834d617d8d5453"
+  - "18a8fe4997e053fe"
+  - "71544041acf754bc"
+  - "0cd6cff135c25fa9"
+  - "60ad86e2dbf156b5"
+  - "067d36d6568657f4"
+  - "51b40354373a5fac"
+  - "eb2ac6cc24f55f6e"
+  - "d3be3fa904135dd9"
+  - "338ca19e3fde5381"
+  - "914f752db44d5143"
+  - "c921e9258bdf5c0c"
+  - "ba267dbeb0c853b5"
+  - "2b3f110c96995dd1"
+  - "de3cc0dd7ac45a65"
+  - "c2c649fcd5325b3d"
+  - "6f2ce5e5530b5e3c"
+  - "99ef05a2e6a45454"
+  - "0b7bb38b72ff5034"
+  - "edbc6fe0dfbf51f1"
+  - "6fd36832e6925f74"
+  - "295154d51713573f"
+  - "6eb38f317f2251f2"
+  - "46236093f497573f"
+  - "2fad34f49b825d6b"
+  - "d453b49dafae5dd5"
+  - "80a05e5b3037536a"
+  - "4095fd4af9a45b18"
+  - "33b448fab23a5d03"
+  - "ebf09047e62a5fb8"
+  - "a112ea9f3d2b5d5b"
+  - "7289414e82da5b00"
+  - "1e3f5ab092335059"
+  - "134e675d2807537f"
+  - "e569500a38a256bf"
+  - "0e165b03aae35700"
+  - "5bc4f584c6325e50"
+  - "5cb7891d29545bd4"
+  - "f67f6478ccf65687"
+  - "80ababf8dcfb5914"
+  - "b327b4d0432a51a1"
+  - "f8c717165ff15ff7"
+  - "df68e9d709e65b1e"
+  - "db363d844b3754f1"
+  - "f9ac8947d2c55c1b"
+  - "ae6e6bd7567d56bc"
+  - "62db9dc16ffd5135"
+  - "f352e2c4378b5ea1"
+  - "99e63d494deb5808"
+  - "3cd758f0d51a55e5"
+  - "98c66f5373705fd7"
+  - "0488dbdf03b55f00"
+  - "9e220701888b5ab2"
+  - "daa841dbda985ed0"
+  - "8181c455582c5623"
+  - "9e7b8fa4248d55de"
+  - "159942fd13675580"
+  - "820bf3685bc955ef"
+  - "b8fc7d499e705b68"
+log_names: null
+map_names: null
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+expand_scenarios: null
+remove_invalid_goals: true
+shuffle: false
